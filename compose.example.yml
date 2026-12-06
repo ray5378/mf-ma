@@ -1,6 +1,6 @@
 services:
   ma:
-    image: ghcr.io/ray5378/mf-ma:2.10.15
+    image: ghcr.io/ray5378/mf-ma:latest
     container_name: mf-ma
     restart: unless-stopped
     # DLNA / AirPlay / Sendspin 设备发现都需要 host 网络。

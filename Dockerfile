@@ -5,9 +5,10 @@
 # 关闭 Sendspin 广告 / Sendspin 强制 FLAC）。
 #
 # 构建：
-#   docker build --build-arg MA_IMAGE_TAG=2.10.15 -t mf-ma:2.10.15 .
-# 发布由 .github/workflows/build.yml 推到 ghcr.io/<owner>/mf-ma。
-ARG MA_IMAGE_TAG=2.10.15
+#   docker build -t mf-ma:latest .                    # 跟随上游 latest
+#   docker build --build-arg MA_IMAGE_TAG=2.10.15 -t mf-ma:2.10.15 .  # 需要钉版本时
+# 发布由 .github/workflows/build.yml 推到 ghcr.io/<owner>/mf-ma（默认 latest）。
+ARG MA_IMAGE_TAG=latest
 FROM ghcr.io/music-assistant/server:${MA_IMAGE_TAG}
 
 LABEL org.opencontainers.image.title="mf-ma" \

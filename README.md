@@ -18,9 +18,9 @@ MusicFlow 专用的 Music Assistant sidecar 镜像：**官方 MA 镜像原样不
 
 ## 镜像 tag
 
-- `ghcr.io/ray5378/mf-ma:2.10.15`：钉死某个上游 MA 版本（推荐生产使用）
-- `ghcr.io/ray5378/mf-ma:latest`：跟随默认 `MA_IMAGE_TAG` 的最新一次构建
-- `ghcr.io/ray5378/mf-ma:sha-<commit>`：对应本仓库某次提交
+- `ghcr.io/ray5378/mf-ma:latest`：**默认**，基础镜像跟随官方 MA `latest`，每次构建自动刷新（不用改版本号）
+- `ghcr.io/ray5378/mf-ma:sha-<commit>`：对应本仓库某次提交，便于追溯
+- 需要钉死上游版本时：手动 dispatch 时填 `ma_tag`（如 `2.10.15`），或本地 `--build-arg MA_IMAGE_TAG=2.10.15`
 
 ## 用法
 
@@ -41,15 +41,16 @@ services:
   - `MF_MA_TOKEN=<在 MA 里生成>`
   - `MF_MA_CONTROL=on`
   - `MF_ADVERTISE=0`（广告由 MusicFlow 负责）
-- 想升级 MA：把 `MA_IMAGE_TAG` 改成新的上游 tag（或 workflow_dispatch 填 `ma_tag`），触发构建；先看启动日志里 5 个补丁是否都命中。
+- 想升级 MA：**不用改版本号**，重新跑一次 workflow（push 本仓库或手动 dispatch）即可，默认产出 `:latest`；CI 的 Smoke 会校验 5 个补丁是否都命中，不中直接红。
 
 ## 构建
 
 本仓库的 GitHub Actions（`.github/workflows/build.yml`）在 push `main`、打 `v*` tag 或手动 dispatch 时：
 
-1. `docker buildx build` 用 `MA_IMAGE_TAG`（默认 `2.10.15`）作为基础镜像；
+1. `docker buildx build` 以 `MA_IMAGE_TAG`（默认 `latest`）为基础镜像；
 2. 产出 `linux/amd64` + `linux/arm64` 多架构镜像；
-3. 推到 `ghcr.io/<repo_owner>/mf-ma`，tag 见上。
+3. 推到 `ghcr.io/<repo_owner>/mf-ma`，默认 tag 为 `latest` 与 `sha-<commit>`；
+4. 拉回刚推送的镜像跑 `--help`，断言 5 个 shim 补丁全部命中。
 
 本地构建：
 

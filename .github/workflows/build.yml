@@ -50,3 +50,27 @@ jobs:
             ghcr.io/${{ github.repository_owner }}/mf-ma:sha-${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # 构建成功 ≠ shim 在新 MA 版本上真的命中。这里用 --help 让 MA 解析完参数即退出，
+      # 只验证 shim 的 5 个补丁目标；任一补丁没命中就让 CI 红。
+      - name: Smoke test shim targets
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${{ github.repository_owner }}/mf-ma:${{ env.MA_IMAGE_TAG }}"
+          for i in $(seq 1 12); do
+            if docker pull --platform linux/amd64 "$IMAGE"; then
+              break
+            fi
+            echo "镜像暂不可拉取，重试 $i/12"
+            sleep 5
+          done
+          OUT=$(docker run --rm --platform linux/amd64 "$IMAGE" --help 2>&1 || true)
+          echo "$OUT" | grep -m1 '\[MF_SHIM\]' || true
+          for name in passthrough didl discovery sendspin sendspin_flac; do
+            echo "$OUT" | grep -qF "'$name': True" || {
+              echo "shim 补丁未命中: $name"
+              echo "$OUT"
+              exit 1
+            }
+          done
+          echo "shim targets ok"

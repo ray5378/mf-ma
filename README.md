@@ -1,0 +1,69 @@
+# mf-ma
+
+MusicFlow 专用的 Music Assistant sidecar 镜像：**官方 MA 镜像原样不动**，只在 MA 启动前向进程内注入一层薄的兼容 shim。
+
+独立成仓的原因：这层 shim 必须基于官方镜像（相同 Python 3.14 / Debian 13 / FFmpeg / aiosendspin），但入口和行为与官方镜像有差别，不能混在 MusicFlow 主镜像的构建流程里。MA 升级时只需要改一个 tag 重新构建本仓库，MusicFlow 镜像不用动。
+
+## shim 做了什么
+
+| 补丁 | 作用 | 原因 |
+|---|---|---|
+| 流直通 | 带 `musicflow_passthrough` 的 `PlayerMedia`，`StreamsController.resolve_stream_url` 直接返回原 URI | 不让 MA 把 MusicFlow 的流改写成 `/flow/...` 或再转码一层 |
+| DIDL MIME | 修正 DLNA `protocolInfo` 里的 MIME（`audio/flac`、`audio/mpeg`），并把 `DLNA.ORG_FLAGS=0150` 改为 `0170` | DLNA 设备识别与拖动依赖正确的 MIME/标志 |
+| 关闭 `_mass._tcp` 广告 | `DiscoveryController._register_mass_service` 置空 | 避免和 MusicFlow 抢发现入口；MusicFlow 是唯一广告方 |
+| 关闭 Sendspin 服务广告 | `SendspinServer.start_server(advertise_addresses=[])` | 保留客户端发现，不对外宣告 MA 的 Sendspin 服务 |
+| Sendspin 强制 FLAC | 覆盖 `PlayerV1Role._ensure_preferred_format`，优先选 FLAC | MA 默认 32bit float PCM/48k 实测约 3.1Mbps，ESP32 端 TCP 背压后 WebSocket 1006 断开；FLAC 约 1Mbps |
+
+启动日志会打印一行 `[MF_SHIM] version=... targets={...}`。**passthrough 补丁失败会直接退出（exit 2）**，不允许“看似启动成功但流被改写”。目前验证到 MA `2.10.15`。
+
+## 镜像 tag
+
+- `ghcr.io/ray5378/mf-ma:2.10.15`：钉死某个上游 MA 版本（推荐生产使用）
+- `ghcr.io/ray5378/mf-ma:latest`：跟随默认 `MA_IMAGE_TAG` 的最新一次构建
+- `ghcr.io/ray5378/mf-ma:sha-<commit>`：对应本仓库某次提交
+
+## 用法
+
+```yaml
+services:
+  ma:
+    image: ghcr.io/ray5378/mf-ma:2.10.15
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./ma-data:/data
+```
+
+- 端口：MA webserver `8095`，aiosendspin `8927`；MusicFlow 自己的 Sendspin 是 `38927`，两者刻意错开。
+- 数据：MA 配置、provider、认证 token 都在 `/data`，务必挂持久卷。**不要**在镜像里写 token。
+- MusicFlow 侧对应配置（容器内同机）：
+  - `MF_MA_URL=http://127.0.0.1:8095`
+  - `MF_MA_TOKEN=<在 MA 里生成>`
+  - `MF_MA_CONTROL=on`
+  - `MF_ADVERTISE=0`（广告由 MusicFlow 负责）
+- 想升级 MA：把 `MA_IMAGE_TAG` 改成新的上游 tag（或 workflow_dispatch 填 `ma_tag`），触发构建；先看启动日志里 5 个补丁是否都命中。
+
+## 构建
+
+本仓库的 GitHub Actions（`.github/workflows/build.yml`）在 push `main`、打 `v*` tag 或手动 dispatch 时：
+
+1. `docker buildx build` 用 `MA_IMAGE_TAG`（默认 `2.10.15`）作为基础镜像；
+2. 产出 `linux/amd64` + `linux/arm64` 多架构镜像；
+3. 推到 `ghcr.io/<repo_owner>/mf-ma`，tag 见上。
+
+本地构建：
+
+```bash
+docker build --build-arg MA_IMAGE_TAG=2.10.15 -t mf-ma:2.10.15 .
+docker run --rm --network host -v "$PWD/ma-data:/data" mf-ma:2.10.15
+```
+
+## 目录
+
+```
+Dockerfile            # 官方镜像 + shim 入口
+mf-entrypoint.sh      # jemalloc 预载后 exec shim
+ma_host.py            # 5 处补丁 + runpy 启动 MA
+compose.example.yml
+.github/workflows/build.yml
+```

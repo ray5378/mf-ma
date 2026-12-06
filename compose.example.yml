@@ -1,0 +1,13 @@
+services:
+  ma:
+    image: ghcr.io/ray5378/mf-ma:2.10.15
+    container_name: mf-ma
+    restart: unless-stopped
+    # DLNA / AirPlay / Sendspin 设备发现都需要 host 网络。
+    network_mode: host
+    volumes:
+      - ./ma-data:/data
+    environment:
+      - TZ=Asia/Shanghai
+      - MF_SHIM_LOG_LEVEL=INFO
+    # 镜像已内置健康检查：127.0.0.1:8095 TCP 可连。

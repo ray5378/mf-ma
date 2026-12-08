@@ -13,8 +13,22 @@ MusicFlow 专用的 Music Assistant sidecar 镜像：**官方 MA 镜像原样不
 | 关闭 `_mass._tcp` 广告 | `DiscoveryController._register_mass_service` 置空 | 避免和 MusicFlow 抢发现入口；MusicFlow 是唯一广告方 |
 | 关闭 Sendspin 服务广告 | `SendspinServer.start_server(advertise_addresses=[])` | 保留客户端发现，不对外宣告 MA 的 Sendspin 服务 |
 | Sendspin 强制 FLAC | 覆盖 `PlayerV1Role._ensure_preferred_format`，优先选 FLAC | MA 默认 32bit float PCM/48k 实测约 3.1Mbps，ESP32 端 TCP 背压后 WebSocket 1006 断开；FLAC 约 1Mbps |
+| 组成员命令过滤 | 未认证且目标在组内的 `pause`/`stop` 一律忽略 | 成员切输入时设备侧发 STOP，MA 会重定向成停整组 |
+| AirPlay 提前量 | `AIRPLAY_COLD_GROUP_START_LEAD_MS` 默认 2500ms → 1000ms（`MF_AIRPLAY_COLD_LEAD_MS` 可调） | 缩短换歌空档 |
+| 版本信息页 | 给 MA webserver 挂免登录 `GET /mf/version`，展示 MF-MA 版本/commit/构建时间 + MA 上游版本 + 各补丁状态；加 `?format=json` 返回 JSON | 便于确认线上跑的是哪一版 |
 
-启动日志会打印一行 `[MF_SHIM] version=... targets={...}`。**passthrough 补丁失败会直接退出（exit 2）**，不允许“看似启动成功但流被改写”。目前验证到 MA `2.10.15`。
+启动日志会打印一行 `[MF_SHIM] version=... targets={...} mf_version=... mf_commit=...`。**passthrough 补丁失败会直接退出（exit 2）**，不允许“看似启动成功但流被改写”。目前验证到 MA `2.10.15`。
+
+## 版本信息页
+
+构建时由 Dockerfile 的 `version` 阶段从仓库 `.git` 读出 tag/commit，写入镜像内 `/etc/mf-ma-version.env`（不需要 CI 传 build-arg）。运行时 shim 在 MA webserver 上挂一个免登录路由：
+
+- 浏览器：`http://<host>:8095/mf/version`
+- JSON：`http://<host>:8095/mf/version?format=json`
+
+页面显示：MF-MA 版本号（git tag）、commit（短/全长 + GitHub 链接）、构建时间（UTC）、MA 上游运行时版本（`importlib.metadata` 实测）、构建时基于的 MA 镜像 tag，以及各 shim 补丁是否命中。
+
+> 该文件是**只读构建信息**，无需持久化。mf-ma 若有其他**自有配置**（非 MA 官方），必须写到 `/data/` 下（如 `/data/mf-shim/`）才能跨容器重建持久化 —— 见 MusicFlow 交接文档 §7.2 第 11 条。
 
 ## 镜像 tag
 
@@ -41,7 +55,7 @@ services:
   - `MF_MA_TOKEN=<在 MA 里生成>`
   - `MF_MA_CONTROL=on`
   - `MF_ADVERTISE=0`（广告由 MusicFlow 负责）
-- 想升级 MA：**不用改版本号**，重新跑一次 workflow（push 本仓库或手动 dispatch）即可，默认产出 `:latest`；CI 的 Smoke 会校验 5 个补丁是否都命中，不中直接红。
+- 想升级 MA：**不用改版本号**，重新跑一次 workflow（push 本仓库或手动 dispatch）即可，默认产出 `:latest`；CI 的 Smoke 会校验 5 个核心补丁（`passthrough/didl/discovery/sendspin/sendspin_flac`）是否都命中，不中直接红。
 
 ## 构建
 
@@ -62,9 +76,9 @@ docker run --rm --network host -v "$PWD/ma-data:/data" mf-ma:2.10.15
 ## 目录
 
 ```
-Dockerfile            # 官方镜像 + shim 入口
+Dockerfile            # 多阶段：version 阶段从 .git 生成 /etc/mf-ma-version.env；运行阶段 = 官方镜像 + shim
 mf-entrypoint.sh      # jemalloc 预载后 exec shim
-ma_host.py            # 5 处补丁 + runpy 启动 MA
+ma_host.py            # 兼容补丁 + 版本页 + runpy 启动 MA
 compose.example.yml
 .github/workflows/build.yml
 ```

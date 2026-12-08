@@ -14,7 +14,9 @@
 
 from __future__ import annotations
 
+import html
 import importlib
+import importlib.metadata as importlib_metadata
 import logging
 import os
 import re
@@ -340,7 +342,35 @@ def _patch_airplay_cold_lead() -> bool:
     return True
 
 
+def _read_build_info() -> dict[str, str]:
+    """读取构建时注入的版本信息（`/etc/mf-ma-version.env`，KEY=VALUE 每行一条）。
+
+    优先级：镜像内文件 > 环境变量 > 空串。文件由 Dockerfile 的 version 阶段写入，
+    环境变量兜底方便本地 `docker run -e` 调试。
+    """
+    info: dict[str, str] = {}
+    try:
+        with open("/etc/mf-ma-version.env", "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                info[key.strip()] = value.strip()
+    except OSError:
+        pass
+    for key in ("MF_MA_VERSION", "MF_MA_COMMIT", "MF_MA_COMMIT_SHORT", "MF_MA_BUILD_DATE", "MF_MA_MA_TAG"):
+        if not info.get(key) and os.environ.get(key):
+            info[key] = os.environ[key].strip()
+    return info
+
+
 def _probe_version() -> str:
+    """MA 上游版本：优先包元数据（真实 2.10.15），退化为模块常量。"""
+    try:
+        return importlib_metadata.version("music-assistant")
+    except Exception:  # noqa: BLE001
+        pass
     for module_name in ("music_assistant.constants", "music_assistant"):
         try:
             module = importlib.import_module(module_name)
@@ -351,6 +381,169 @@ def _probe_version() -> str:
             if value:
                 return str(value)
     return "unknown"
+
+
+def _version_page_html(ma_version: str, targets: Mapping[str, bool]) -> str:
+    """渲染版本信息页（纯内联 CSS，暗色友好，无外部依赖/无 JS 请求）。"""
+    info = _read_build_info()
+    mf_version = info.get("MF_MA_VERSION") or "dev"
+    commit = info.get("MF_MA_COMMIT") or "unknown"
+    commit_short = info.get("MF_MA_COMMIT_SHORT") or (commit[:7] if commit != "unknown" else "unknown")
+    build_date = info.get("MF_MA_BUILD_DATE") or "unknown"
+    ma_tag = info.get("MF_MA_MA_TAG") or "latest"
+
+    def esc(v: str) -> str:
+        return html.escape(str(v))
+
+    rows = [
+        ("MF-MA 版本", esc(mf_version), "本镜像（mf-ma shim）的版本号，取自构建时的 git tag"),
+        (
+            "Commit",
+            f'<a href="https://github.com/ray5378/mf-ma/commit/{esc(commit)}" target="_blank" '
+            f'rel="noopener">{esc(commit_short)}</a>'
+            + (f' <span class="muted">({esc(commit)})</span>' if len(commit) > 7 else ""),
+            "本镜像对应的 mf-ma 仓库提交",
+        ),
+        ("构建时间", esc(build_date), "镜像构建时间（UTC）"),
+        ("MA 上游版本", esc(ma_version), "官方 Music Assistant 运行时版本（实际探测）"),
+        ("MA 基线 tag", esc(ma_tag), "构建时基于的官方 MA 镜像 tag"),
+    ]
+
+    row_html = "".join(
+        f'<tr><th>{esc(label)}<span class="hint">{esc(hint)}</span></th><td>{value}</td></tr>'
+        for label, value, hint in rows
+    )
+
+    patch_rows = "".join(
+        f'<li><span class="dot {"ok" if ok else "bad"}"></span>'
+        f'<span class="pname">{esc(name)}</span>'
+        f'<span class="pstate">{"已生效" if ok else "未命中"}</span></li>'
+        for name, ok in targets.items()
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MF-MA 版本信息</title>
+<style>
+  :root {{
+    color-scheme: light dark;
+    --bg: #f6f7f9; --card: #ffffff; --fg: #1c1f23; --muted: #6b7280;
+    --line: #e5e7eb; --ok: #16a34a; --bad: #dc2626; --accent: #2563eb;
+  }}
+  @media (prefers-color-scheme: dark) {{
+    :root {{ --bg:#0f1115; --card:#171a21; --fg:#e6e8eb; --muted:#9aa3ad;
+             --line:#2a2f3a; --ok:#22c55e; --bad:#ef4444; --accent:#60a5fa; }}
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin:0; padding:32px 16px; background:var(--bg); color:var(--fg);
+          font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",
+          "PingFang SC","Microsoft YaHei",sans-serif; }}
+  .wrap {{ max-width:720px; margin:0 auto; }}
+  h1 {{ font-size:20px; margin:0 0 4px; display:flex; align-items:center; gap:10px; }}
+  .badge {{ font-size:12px; font-weight:600; padding:2px 9px; border-radius:999px;
+            background:color-mix(in srgb, var(--accent) 14%, transparent); color:var(--accent); }}
+  .sub {{ color:var(--muted); font-size:13px; margin:0 0 20px; }}
+  .card {{ background:var(--card); border:1px solid var(--line); border-radius:12px;
+           padding:6px 18px; margin-bottom:18px; }}
+  table {{ width:100%; border-collapse:collapse; }}
+  tr + tr {{ border-top:1px solid var(--line); }}
+  th, td {{ text-align:left; padding:12px 0; vertical-align:top; font-weight:400; }}
+  th {{ width:44%; color:var(--muted); font-size:13px; }}
+  th .hint {{ display:block; font-size:11px; opacity:.75; margin-top:2px; }}
+  td {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:14px;
+        word-break:break-all; }}
+  a {{ color:var(--accent); text-decoration:none; }}
+  a:hover {{ text-decoration:underline; }}
+  .muted {{ color:var(--muted); font-size:12px; }}
+  h2 {{ font-size:14px; color:var(--muted); font-weight:600; margin:0 0 6px; }}
+  ul {{ list-style:none; margin:0; padding:2px 0; }}
+  li {{ display:flex; align-items:center; gap:9px; padding:7px 0; font-size:13px; }}
+  li + li {{ border-top:1px solid var(--line); }}
+  .dot {{ width:8px; height:8px; border-radius:50%; flex:none; }}
+  .dot.ok {{ background:var(--ok); }} .dot.bad {{ background:var(--bad); }}
+  .pname {{ flex:1; font-family:ui-monospace,Menlo,monospace; }}
+  .pstate {{ color:var(--muted); font-size:12px; }}
+  footer {{ color:var(--muted); font-size:12px; text-align:center; margin-top:8px; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>MF-MA <span class="badge">{esc(mf_version)}</span></h1>
+  <p class="sub">MusicFlow 专用的 Music Assistant sidecar —— 版本与构建信息</p>
+
+  <div class="card">
+    <table>{row_html}</table>
+  </div>
+
+  <div class="card">
+    <h2>shim 补丁状态</h2>
+    <ul>{patch_rows}</ul>
+  </div>
+
+  <footer>此页面由 mf-ma shim 注入 · <code>/mf/version</code></footer>
+</div>
+</body>
+</html>
+"""
+
+
+def _patch_version_page(ma_version: str, targets: Mapping[str, bool]) -> bool:
+    """给 MA webserver 挂一个免登录的 `/mf/version` 版本信息页。
+
+    MA 的 static routes（`/setup`、`/auth/login` 等）不经 auth middleware，直接
+    `router.add_route`；这里在 `Webserver.setup` 装静态路由时把我们的 handler 追加
+    进去，于是页面天然免登录、且注册在 catch-all 之前不会被吞。
+    """
+    try:
+        from music_assistant.helpers.webserver import Webserver
+    except Exception as exc:  # noqa: BLE001
+        log.info("shim: 未找到 Webserver，跳过版本页: %s", exc)
+        return False
+    original = Webserver.setup
+    if getattr(original, "_mf_version_page_patched", False):
+        return True
+
+    async def handle_version(request: Any) -> Any:
+        from aiohttp import web as _web
+
+        body = _version_page_html(ma_version, targets)
+        if str(request.query.get("format", "")).lower() == "json":
+            from json import dumps
+
+            info = _read_build_info()
+            return _web.json_response(
+                {
+                    "mf_ma_version": info.get("MF_MA_VERSION") or "dev",
+                    "mf_ma_commit": info.get("MF_MA_COMMIT") or "unknown",
+                    "mf_ma_commit_short": info.get("MF_MA_COMMIT_SHORT") or "",
+                    "mf_ma_build_date": info.get("MF_MA_BUILD_DATE") or "",
+                    "ma_version": ma_version,
+                    "ma_image_tag": info.get("MF_MA_MA_TAG") or "latest",
+                    "shim_targets": dict(targets),
+                }
+            )
+        return _web.Response(text=body, content_type="text/html", charset="utf-8")
+
+    handle_version._mf_version_handler = True  # type: ignore[attr-defined]
+
+    async def setup(self: Any, *args: Any, **kwargs: Any) -> Any:
+        static_routes = kwargs.get("static_routes")
+        if static_routes is None and len(args) >= 3:
+            static_routes = args[2]
+        if static_routes is not None:
+            try:
+                static_routes.append(("GET", "/mf/version", handle_version))
+            except Exception:  # noqa: BLE001
+                pass
+        return await original(self, *args, **kwargs)
+
+    setup._mf_version_page_patched = True  # type: ignore[attr-defined]
+    Webserver.setup = setup
+    log.info("shim: 版本信息页已安装 (/mf/version)")
+    return True
 
 
 def main() -> None:
@@ -364,8 +557,11 @@ def main() -> None:
         "group_device_commands": _patch_group_device_commands(),
         "airplay_cold_lead": _patch_airplay_cold_lead(),
     }
+    results["version_page"] = _patch_version_page(version, results)
     print(
         f"[MF_SHIM] version={version} targets={results} "
+        f"mf_version={_read_build_info().get('MF_MA_VERSION', 'dev')} "
+        f"mf_commit={_read_build_info().get('MF_MA_COMMIT_SHORT', 'unknown')} "
         f"api_min={os.environ.get('MF_MA_API_MIN', '')} "
         f"api_max={os.environ.get('MF_MA_API_MAX', '')}",
         flush=True,

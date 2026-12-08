@@ -6,7 +6,9 @@
 2. DIDL MIME：修正 DLNA `protocolInfo`，保留 MusicFlow 的 `audio/flac` /
    `audio/mpeg` 与 0170 flags；
 3. 广告抑制：关闭 MA `_mass._tcp`、DACP/Sendspin 服务广告；MusicFlow 是唯一广告方；
-4. 版本探针：打印 MA 版本与 shim 目标是否命中，供 MusicFlow 契约测试读取。
+4. 唤醒窗口：注册 `musicflow/wake`，MF 通知后按协议重拨/立即发现一次，5s 节拍、
+   上线即停、最长 180s；
+5. 版本探针：打印 MA 版本与 shim 目标是否命中，供 MusicFlow 契约测试读取。
 
 启动方式：官方镜像 ENTRYPOINT 替换为 `python /ma_host.py`，脚本最后 `runpy`
 启动 MA 自身入口。
@@ -559,6 +561,341 @@ def _patch_version_page(ma_version: str, targets: Mapping[str, bool]) -> bool:
     return True
 
 
+# ---------------------------------------------------------------------------
+# 唤醒窗口（`musicflow/wake`）：MF 通知 → shim 每 5s 拉一次，设备上线即停，
+# 硬上限 3 分钟，到点回归原链路。
+#
+# 为什么需要它（2026-12-08 240 真机实测，三个协议各测一遍）：
+#   sendspin  设备 mDNS 播报比 TCP 就绪早（esp32-player-meet 实测早 55s）。
+#             aiosendspin `_handle_service_added` → `_dial(url)`，而 `_dial` 的
+#             `retry_initial_connection` 默认 False（server.py:695/1669）⇒ 首连
+#             失败直接 return，拨号任务结束；同时 URL 已写进 `_mdns_client_urls`、
+#             `_mdns_missing_clients` 已 pop，`_mdns_requery` 的守卫
+#             （server.py:1597）当场失效 ⇒ 重扫也永久停摆。实测 6 分钟零动作。
+#   dlna       `DLNAPlayer.poll()` 在 `device is None` 且 `force_poll=False` 时
+#             直接 return（player.py:366-370），available 只能靠 SSDP 的
+#             `UPNP_DISCOVERY_INTERVAL = 300`（controller.py:46）救回。
+#             实测 MUZO 上电 → 3 分 52 秒后 DLNA 才翻 true，且全程零日志。
+#   airplay    AirPlay 协议输出的 available 恒为 true（掉电不翻转）。掉电时
+#             mDNS `Removed` 走的是 `players.unregister(ap...)`（provider.py
+#             :308-316 附近），而 Universal Player 下协议子播放器不是独立
+#             player，unregister 是空操作 ⇒ MA 不知道它掉过线，也不会重连。
+#             实测上电 3 分钟内 MA 除了我们自己那条 WS 之外零日志。
+#
+# 结论：缺的不是「重扫」，是「重拨 / 立即发现一次」。所以三条链路各用各的：
+#   sendspin  `connect_to_client(url, retry_initial_connection=True)`（公开
+#             API，docstring 明写用于「mDNS 不可得时持续重试」）。重复调用同一
+#             URL 会 set 掉 `_retry_events[url]`，等于把 backoff 睡眠打断 ⇒
+#             天然就是 5s 一次，不需要改 `MAX_RECONNECT_BACKOFF_S` 全局常量。
+#   dlna      `DiscoveryController.run_provider_discovery(dlna_provider)`，即
+#             把 300s 的 SSDP 周期按需提前跑一轮（走的是 normal 的
+#             `_device_discovered` → `setup()` 路径，只有它能正确翻 available）。
+#   airplay   定向查询该设备已知的 mDNS 记录（`AsyncServiceInfo.async_request`
+#             —— 注意 `async_find_mdns_service` 只查缓存不发查询，不能用），
+#             再用 TCP 探活确认设备真的起来了，然后喂给 provider 的
+#             `on_mdns_service_state_change(Added, info)` 刷新地址。
+# ---------------------------------------------------------------------------
+
+WAKE_COMMAND = "musicflow/wake"
+WAKE_TICK_S = 5.0
+WAKE_MAX_TTL_S = 180.0
+_WAKE_MASS: Any = None
+_WAKE_JOBS: dict[str, dict[str, Any]] = {}
+
+
+def _wake_player_domain(player: Any) -> str:
+    domain = getattr(getattr(player, "provider", None), "domain", None)
+    if domain:
+        return str(domain)
+    provider_id = str(getattr(player, "provider_id", "") or "")
+    return provider_id.split("--", 1)[0]
+
+
+def _wake_find_provider(mass: Any, domain: str) -> Any:
+    # 用 `_providers` 而不是 `get_providers()`：后者会读 `get_current_user()`
+    # （mass.py:524），而唤醒 tick 跑在后台任务里、没有请求上下文。
+    for provider in list(getattr(mass, "_providers", {}).values()):
+        if str(getattr(provider, "domain", "")) == domain:
+            return provider
+    return None
+
+
+def _wake_find_player(mass: Any, player_id: str, domain: str) -> Any:
+    """按 MA player_id 找目标协议的播放器对象。
+
+    MF 通常只知道设备级 player_id（例如 Universal Player `upa5b26934`），真正
+    要唤醒的是挂在它下面的协议子播放器（`protocol_parent_id` 指向它）。
+    """
+    players = getattr(getattr(mass, "players", None), "_players", {}) or {}
+    direct = players.get(player_id)
+    if direct is not None and _wake_player_domain(direct) == domain:
+        return direct
+    for child in players.values():
+        if getattr(child, "protocol_parent_id", None) != player_id:
+            continue
+        if _wake_player_domain(child) == domain:
+            return child
+    return None
+
+
+async def _wake_tcp_reachable(addresses: Any, port: Any) -> bool:
+    """TCP 探活：mDNS 缓存有 4500s TTL，光看记录会误判「设备还在」。"""
+    import asyncio as _asyncio
+
+    if not addresses or not port:
+        return False
+    for address in addresses:
+        writer = None
+        try:
+            _, writer = await _asyncio.wait_for(
+                _asyncio.open_connection(str(address), int(port)), timeout=1.2
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:  # noqa: BLE001
+                    pass
+        return True
+    return False
+
+
+async def _wake_sendspin(mass: Any, target: str) -> bool:
+    provider = _wake_find_provider(mass, "sendspin")
+    server = getattr(provider, "server_api", None) if provider is not None else None
+    if server is None:
+        return True  # 没装 sendspin provider，窗口无事可做
+    url = target if target.startswith(("ws://", "wss://")) else (server.get_client_url(target) or "")
+    if not url:
+        return True
+    client_id = server.get_client_id_for_url(url)
+    if client_id:
+        client = server.get_client(client_id)
+        if client is not None and getattr(client, "is_connected", False):
+            return True
+    from aiosendspin.models.types import ConnectionReason
+
+    server.connect_to_client(
+        url,
+        connection_reason=ConnectionReason.PLAYBACK,
+        # 关键：首连失败不再直接 return，而是走 capped backoff 重连
+        # （server.py:658-666 的官方文档写法）；重复调用会打断 backoff 睡眠。
+        retry_initial_connection=True,
+    )
+    return False
+
+
+async def _wake_dlna(mass: Any, target: str) -> bool:
+    player = _wake_find_player(mass, target, "dlna")
+    if player is None:
+        return True
+    if getattr(player, "available", False) and getattr(player, "device", None) is not None:
+        return True
+    provider = _wake_find_provider(mass, "dlna")
+    if provider is None:
+        return True
+    # 走 300s 的那个 SSDP 周期（controller.py:46），按需提前跑一轮。
+    # 只有这条路径会经 `_device_discovered` → `setup()` 正确翻 available；
+    # 直接 force_poll + poll() 只会把 device 连上，available 仍是 false。
+    try:
+        await mass.discovery.run_provider_discovery(provider)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("shim: wake dlna 发现失败: %s", exc)
+        return False
+    return bool(getattr(player, "available", False))
+
+
+async def _wake_airplay(mass: Any, target: str) -> bool:
+    player = _wake_find_player(mass, target, "airplay")
+    provider = _wake_find_provider(mass, "airplay")
+    if player is None or provider is None:
+        return True
+    cached = None
+    for attr in ("airplay_discovery_info", "raop_discovery_info"):
+        candidate = getattr(player, attr, None)
+        if candidate is not None and getattr(candidate, "name", None):
+            cached = candidate
+            break
+    if cached is None:
+        # 没有记录就没法定向查询，退回一次 provider 级 replay（串行、慢，
+        # 只做兜底）。
+        try:
+            await mass.discovery.run_provider_discovery(provider)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("shim: wake airplay replay 失败: %s", exc)
+        return False
+    try:
+        from zeroconf import ServiceStateChange
+        from zeroconf.asyncio import AsyncServiceInfo
+
+        zeroconf = mass.discovery.aiozc.zeroconf
+        fresh = AsyncServiceInfo(cached.type, cached.name)
+        # async_request 会真的发查询（`async_find_mdns_service` 只查缓存不发），
+        # 设备换 IP 时靠它拿到新的 A 记录。
+        if not await fresh.async_request(zeroconf, 1500):
+            fresh = cached
+        if not await _wake_tcp_reachable(fresh.parsed_addresses(), fresh.port):
+            return False
+        await provider.on_mdns_service_state_change(
+            cached.name, ServiceStateChange.Added, fresh
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.debug("shim: wake airplay 失败: %s", exc)
+        return False
+
+
+async def _wake_tick(mass: Any, proto: str, target: str) -> bool:
+    if proto == "sendspin":
+        return await _wake_sendspin(mass, target)
+    if proto == "dlna":
+        return await _wake_dlna(mass, target)
+    if proto == "airplay":
+        return await _wake_airplay(mass, target)
+    return True
+
+
+async def _wake_expire(job: dict[str, Any]) -> None:
+    """窗口到点仍未上线：把 sendspin 的拨号任务收掉，回归原生行为。
+
+    `retry_initial_connection` 在 aiosendspin 里是「只升不降」的
+    （`_set_connection_options` 用 `or` 合并），所以只能取消任务 + 清掉该 URL
+    的连接选项，才能真的回到「首连失败即放弃」的原链路。
+    """
+    if job["proto"] != "sendspin":
+        return
+    mass = _WAKE_MASS
+    provider = _wake_find_provider(mass, "sendspin") if mass is not None else None
+    server = getattr(provider, "server_api", None) if provider is not None else None
+    if server is None:
+        return
+    url = job["target"]
+    if not url.startswith(("ws://", "wss://")):
+        url = server.get_client_url(url) or ""
+    if not url:
+        return
+    try:
+        options = getattr(server, "_connection_options", None)
+        if options is not None:
+            options.pop(url, None)
+        task = (getattr(server, "_connection_tasks", {}) or {}).get(url)
+        if task is not None and not task.done():
+            task.cancel()
+        log.info("shim: 唤醒窗口到点，sendspin 拨号任务已收回 %s", url)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("shim: 收回 sendspin 拨号任务失败: %s", exc)
+
+
+async def _wake_loop(job: dict[str, Any]) -> None:
+    import asyncio as _asyncio
+
+    loop = _asyncio.get_running_loop()
+    try:
+        while True:
+            remaining = job["deadline"] - loop.time()
+            if remaining <= 0:
+                break
+            done = False
+            try:
+                done = await _wake_tick(_WAKE_MASS, job["proto"], job["target"])
+            except Exception as exc:  # noqa: BLE001
+                log.warning("shim: 唤醒轮询失败 %s/%s: %s", job["proto"], job["target"], exc)
+            if done:
+                job["done"] = True
+                log.info("shim: 唤醒成功 proto=%s target=%s", job["proto"], job["target"])
+                break
+            remaining = job["deadline"] - loop.time()
+            if remaining <= 0:
+                break
+            await _asyncio.sleep(min(WAKE_TICK_S, remaining))
+    finally:
+        if not job["done"]:
+            await _wake_expire(job)
+        _WAKE_JOBS.pop(job["key"], None)
+
+
+async def mf_wake(proto: str, target: str, ttl_s: int = 180) -> dict[str, Any]:
+    """MA 官方扩展命令 `musicflow/wake`（`mass.register_api_command`）。
+
+    :param proto: `sendspin` / `dlna` / `airplay`
+    :param target: sendspin 传 `ws://host:port/path` 或客户端 id；
+        dlna / airplay 传 MA 的 player_id（设备级或协议子播放器都认）
+    :param ttl_s: 窗口长度（上限 180s）；传 0 表示「设备已上线，立即关窗」
+    """
+    import asyncio as _asyncio
+
+    mass = _WAKE_MASS
+    if mass is None:
+        return {"ok": False, "error": "mass not ready"}
+    proto = str(proto or "").strip().lower()
+    target = str(target or "").strip()
+    if proto not in ("sendspin", "dlna", "airplay"):
+        return {"ok": False, "error": f"unsupported proto: {proto}"}
+    if not target:
+        return {"ok": False, "error": "empty target"}
+    key = f"{proto}:{target}"
+    loop = _asyncio.get_running_loop()
+    job = _WAKE_JOBS.get(key)
+    if int(ttl_s) <= 0:
+        if job is None:
+            return {"ok": True, "active": False}
+        job["deadline"] = loop.time()
+        task = job.get("task")
+        if task is not None and not task.done():
+            task.cancel()
+        _WAKE_JOBS.pop(key, None)
+        log.info("shim: 唤醒窗口关闭 %s/%s", proto, target)
+        return {"ok": True, "active": False}
+    ttl = min(float(ttl_s), WAKE_MAX_TTL_S)
+    if job is not None:
+        job["deadline"] = loop.time() + ttl
+        return {"ok": True, "active": True, "refreshed": True, "ttl_s": ttl}
+    job = {
+        "key": key,
+        "proto": proto,
+        "target": target,
+        "deadline": loop.time() + ttl,
+        "done": False,
+    }
+    job["task"] = _asyncio.create_task(_wake_loop(job))
+    _WAKE_JOBS[key] = job
+    log.info("shim: 唤醒窗口开启 %s/%s ttl=%.0fs", proto, target, ttl)
+    return {"ok": True, "active": True, "ttl_s": ttl}
+
+
+def _patch_wake_api() -> bool:
+    """注册 `musicflow/wake`。用 MA 官方扩展点，不包装任何业务逻辑。
+
+    `MusicAssistant.__init__` 里已经建好 `command_handlers`（mass.py:236），
+    所以在这里注册是安全的；比在 `Webserver.setup` 里挂更早，且能拿到 mass。
+    """
+    try:
+        from music_assistant.mass import MusicAssistant
+    except Exception as exc:  # noqa: BLE001
+        log.warning("shim: 唤醒 API 补丁跳过: %s", exc)
+        return False
+    original = MusicAssistant.__init__
+    if getattr(original, "_mf_wake_patched", False):
+        return True
+
+    def __init__(self: Any, *args: Any, **kwargs: Any) -> None:
+        original(self, *args, **kwargs)
+        global _WAKE_MASS
+        _WAKE_MASS = self
+        try:
+            self.register_api_command(WAKE_COMMAND, mf_wake, required_scope=None)
+            log.info("shim: 唤醒 API 已注册 (%s)", WAKE_COMMAND)
+        except Exception as exc:  # noqa: BLE001
+            log.error("shim: 唤醒 API 注册失败: %s", exc)
+
+    __init__._mf_wake_patched = True  # type: ignore[attr-defined]
+    MusicAssistant.__init__ = __init__
+    return True
+
+
 def main() -> None:
     version = _probe_version()
     results = {
@@ -569,6 +906,7 @@ def main() -> None:
         "sendspin_flac": _patch_sendspin_codec(),
         "group_device_commands": _patch_group_device_commands(),
         "airplay_cold_lead": _patch_airplay_cold_lead(),
+        "wake_api": _patch_wake_api(),
     }
     results["version_page"] = _patch_version_page(version, results)
     print(

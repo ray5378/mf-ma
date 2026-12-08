@@ -245,6 +245,76 @@ def _patch_sendspin_codec() -> bool:
     return True
 
 
+def _patch_group_device_commands() -> bool:
+    """组成员设备自己发的 pause/stop 一律忽略。
+
+    240 实测：HiVi/MUZO 切 AUX 输入时，设备侧 AirPlay 会向 MA 发 STOP/PAUSE
+    （日志里是 `cmd_pause for player MUZO (unauthenticated)`），MA 以「未认证
+    命令 + 该播放器在组内」重定向成「停整组」，把三台设备的活动协议全部清掉，
+    组播中断数秒。用户口径：只有用户操作能改变组，成员自身状态一律无视。
+
+    这里拦「未认证 + 目标在组内（含协议子播放器）」的 pause/stop：组继续推进，
+    掉线/切输入的成员不影响其它在线成员；成员回来自动重新入组。
+    认证过的命令（MusicFlow/Web 用户）不受影响。
+    """
+    try:
+        from music_assistant.controllers.players.controller import PlayerController
+        from music_assistant.controllers.webserver.helpers.auth_middleware import (
+            get_current_user,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("shim: 组成员命令过滤补丁跳过: %s", exc)
+        return False
+
+    def _in_group(controller: Any, player: Any) -> bool:
+        seen: set[str] = set()
+        current = player
+        while current is not None and current.player_id not in seen:
+            seen.add(current.player_id)
+            state = getattr(current, "state", None)
+            if getattr(state, "active_group", None) or getattr(state, "synced_to", None):
+                return True
+            parent_id = getattr(current, "protocol_parent_id", None)
+            current = controller._players.get(parent_id) if parent_id else None
+        return False
+
+    def _wrap(original: Any, label: str) -> Any:
+        async def wrapper(
+            self: Any, player_id: str | None = None, *args: Any, **kwargs: Any
+        ) -> Any:
+            pid = player_id or kwargs.get("player_id")
+            try:
+                player = self._players.get(pid) if pid else None
+                if (
+                    player is not None
+                    and get_current_user() is None
+                    and _in_group(self, player)
+                ):
+                    self.logger.info(
+                        "MF: ignore device-originated %s for grouped player %s "
+                        "(group keeps playing)",
+                        label,
+                        getattr(player, "display_name", pid),
+                    )
+                    return None
+            except Exception:  # noqa: BLE001
+                pass
+            return await original(self, pid, *args, **kwargs)
+
+        wrapper._mf_group_filter = True  # type: ignore[attr-defined]
+        return wrapper
+
+    patched = 0
+    for name, label in (("cmd_pause", "pause"), ("cmd_stop", "stop")):
+        original = getattr(PlayerController, name, None)
+        if original is None or getattr(original, "_mf_group_filter", False):
+            continue
+        setattr(PlayerController, name, _wrap(original, label))
+        patched += 1
+    log.info("shim: 组成员设备侧 pause/stop 过滤已安装 (%d)", patched)
+    return patched > 0
+
+
 def _probe_version() -> str:
     for module_name in ("music_assistant.constants", "music_assistant"):
         try:
@@ -266,6 +336,7 @@ def main() -> None:
         "discovery": _patch_discovery(),
         "sendspin": _patch_sendspin(),
         "sendspin_flac": _patch_sendspin_codec(),
+        "group_device_commands": _patch_group_device_commands(),
     }
     print(
         f"[MF_SHIM] version={version} targets={results} "

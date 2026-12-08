@@ -8,7 +8,9 @@
 3. 广告抑制：关闭 MA `_mass._tcp`、DACP/Sendspin 服务广告；MusicFlow 是唯一广告方；
 4. 唤醒窗口：注册 `musicflow/wake`，MF 通知后按协议重拨/立即发现一次，5s 节拍、
    上线即停、最长 180s；
-5. 版本探针：打印 MA 版本与 shim 目标是否命中，供 MusicFlow 契约测试读取。
+5. 版本探针：打印 MA 版本与 shim 目标是否命中，供 MusicFlow 契约测试读取；
+6. 组长探针：只记日志不改行为——换主两个入口、移除受理、桥起流放弃各埋一条，
+   用来判定「组长断电」走的是无缝换主还是能力表校验循环（见 `_patch_leader_probe`）。
 
 启动方式：官方镜像 ENTRYPOINT 替换为 `python /ma_host.py`，脚本最后 `runpy`
 启动 MA 自身入口。
@@ -24,6 +26,7 @@ import os
 import re
 import runpy
 import sys
+import time
 from functools import wraps
 from typing import Any, Mapping
 from urllib.parse import parse_qs, urlsplit
@@ -357,6 +360,184 @@ def _patch_airplay_cold_lead() -> bool:
     return True
 
 
+# ---------------------------------------------------------------------------
+# 组长/换主行为探针（只观测，不改行为）
+#
+# 2026-12-09 两次断电实测说明：同一个「组长断电」，MA 有两条后果完全不同的路径，
+# 区别只在于 cliairplay 进程当时在不在跑：
+#   A 进程在跑 → 它不是正常停止 → stream.py:1541 打 `process stopped unexpectedly`
+#     → cmd_ungroup(player) → cmd_set_members(移除组长) → `_handle_set_members` 里
+#     `leader_removed and was_playing and domain in PROVIDERS_WITH_DYNAMIC_LEADER_SWITCH`
+#     → `_dynamic_leader_switch`（01:41 实测 1ms 完成，会话 transfer，声音没断）。
+#   B 进程本来就在重连（设备已断电）→ `_start_protocol_from_chunk` 抛错
+#     → 只打 `Failed to start AirPlay protocol`（sendspin_bridge.py:762）
+#     → `_abandon_streaming()`，**这一路没有任何换主入口** ⇒ 组长留在原位，
+#     `_form_syncgroup` 继续拿它的能力表校验全体成员，掉进 can_group_with 循环
+#     （22:37 事故：16 分钟 689 条，dissolve 10 次）。
+# 这条假设无法靠读代码定论（要证明「没被调用」必须看运行时），所以在两个换主
+# 入口、一次移除受理、一次桥放弃处各埋一条日志。下次断电看日志就能判定走 A 还是 B。
+# ---------------------------------------------------------------------------
+
+_PROBE_FAILS: dict[str, tuple[int, float]] = {}
+
+
+def _probe_caller(depth: int = 5) -> str:
+    """最近 depth 层调用栈（最内层在前），形如 `stream.py:1541:_read_stderr <- ...`。"""
+    import traceback
+
+    frames = traceback.extract_stack()[:-2][-depth:]
+    return " <- ".join(
+        f"{os.path.basename(fr.filename)}:{fr.lineno}:{fr.name}" for fr in reversed(frames)
+    )
+
+
+def _probe_player_line(player: Any) -> str:
+    """播放器一行的现场快照：身份 + 可用性 + 协议 + 所属组里是什么角色。"""
+    try:
+        pid = str(getattr(player, "player_id", "?"))
+        state = getattr(player, "state", None)
+        proto = getattr(player, "active_output_protocol", None) or getattr(
+            state, "active_output_protocol", None
+        )
+        bits = [
+            f"pid={pid}",
+            f"name={getattr(player, 'display_name', '?')}",
+            f"avail={getattr(player, 'available', '?')}",
+            f"synced_to={getattr(player, 'synced_to', None)}",
+            f"proto={proto}",
+        ]
+        parent = getattr(player, "protocol_parent_id", None)
+        if parent:
+            bits.append(f"parent={parent}")
+        mass = getattr(player, "mass", None)
+        if mass is not None:
+            for grp in mass.players.all_players(
+                return_unavailable=True, return_protocol_players=True
+            ):
+                leader = getattr(grp, "sync_leader", None)
+                members = list(getattr(getattr(grp, "state", None), "group_members", None) or [])
+                is_leader = leader is not None and getattr(leader, "player_id", None) == pid
+                if is_leader or pid in members or (parent and parent in members):
+                    role = "LEADER" if is_leader else "member"
+                    bits.append(
+                        f"group={getattr(grp, 'display_name', '?')}"
+                        f"[{role}] gstate={getattr(getattr(grp, 'state', None), 'playback_state', '?')}"
+                        f" members={members}"
+                    )
+        return " ".join(bits)
+    except Exception as exc:  # noqa: BLE001 - 探针绝不影响主流程
+        return f"<probe error: {exc}>"
+
+
+def _probe_wrap_async(original: Any, label: str) -> Any:
+    if getattr(original, "_mf_probe", False):
+        return original
+
+    @wraps(original)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        target = args[1] if len(args) > 1 else kwargs.get("old_leader_id", "")
+        log.info("[PROBE] %s 进入 target=%s | %s", label, target, _probe_caller())
+        result = await original(*args, **kwargs)
+        log.info("[PROBE] %s 完成 target=%s", label, target)
+        return result
+
+    wrapper._mf_probe = True  # type: ignore[attr-defined]
+    return wrapper
+
+
+def _patch_leader_probe() -> bool:
+    """埋点：换主两个入口 + 移除受理 + 桥起流放弃。**只加日志，不改行为。**"""
+    try:
+        sync_group = importlib.import_module("music_assistant.providers.sync_group.player")
+        bridge_mod = importlib.import_module(
+            "music_assistant.providers.airplay.sendspin_bridge"
+        )
+        controller_mod = importlib.import_module(
+            "music_assistant.controllers.players.controller"
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("shim: 组长探针跳过: %s", exc)
+        return False
+
+    SyncGroupPlayer = sync_group.SyncGroupPlayer
+    patched = 0
+
+    for name, label in (
+        ("_dynamic_leader_switch", "换主[无缝]"),
+        ("_dissolve_and_reform", "换主[解散重组]"),
+    ):
+        original = getattr(SyncGroupPlayer, name, None)
+        if original is None or getattr(original, "_mf_probe", False):
+            continue
+        setattr(SyncGroupPlayer, name, _probe_wrap_async(original, label))
+        patched += 1
+
+    # 移除受理：`SyncGroupPlayer.set_members(self, to_add=None, to_remove=None)`。
+    # 只在真的带 remove 时打日志——这是「有没有人请求摘组长」的唯一证据。
+    original_set_members = getattr(SyncGroupPlayer, "set_members", None)
+    if original_set_members is not None and not getattr(
+        original_set_members, "_mf_probe", False
+    ):
+
+        @wraps(original_set_members)
+        async def _probe_set_members(*args: Any, **kwargs: Any) -> Any:
+            to_remove = kwargs.get("player_ids_to_remove")
+            if to_remove is None and len(args) > 2:
+                to_remove = args[2]
+            if to_remove:
+                self_obj = args[0]
+                log.info(
+                    "[PROBE] 移除受理 group=%s remove=%s was_playing=%s | %s",
+                    getattr(self_obj, "display_name", "?"),
+                    list(to_remove),
+                    getattr(self_obj, "playback_state", "?"),
+                    _probe_caller(),
+                )
+            return await original_set_members(*args, **kwargs)
+
+        _probe_set_members._mf_probe = True  # type: ignore[attr-defined]
+        setattr(SyncGroupPlayer, "set_members", _probe_set_members)
+        patched += 1
+
+    # 桥起流放弃：这是 B 路径的落点。打现场快照 + 连续失败计数，用来证明
+    # 「起流一直失败但换主从未发生」。
+    Bridge = getattr(bridge_mod, "SendspinAirPlayBridge", None)
+    original_abandon = getattr(Bridge, "_abandon_streaming", None) if Bridge else None
+    if original_abandon is not None and not getattr(original_abandon, "_mf_probe", False):
+
+        @wraps(original_abandon)
+        def _probe_abandon(self: Any) -> Any:  # noqa: ANN001
+            player = getattr(self, "airplay_player", None)
+            line = _probe_player_line(player) if player is not None else "player=?"
+            pid = str(getattr(player, "player_id", "?"))
+            count, first_at = _PROBE_FAILS.get(pid, (0, time.time()))
+            count += 1
+            _PROBE_FAILS[pid] = (count, first_at)
+            log.info(
+                "[PROBE] 桥起流放弃 #%d 连续失败(累计%.0fs) %s | %s",
+                count,
+                time.time() - first_at,
+                line,
+                _probe_caller(6),
+            )
+            return original_abandon(self)
+
+        _probe_abandon._mf_probe = True  # type: ignore[attr-defined]
+        setattr(Bridge, "_abandon_streaming", _probe_abandon)
+        patched += 1
+
+    # 换主路径 A 的发起者：cmd_ungroup。空参也打，它只在成员掉线时被调。
+    Controller = getattr(controller_mod, "PlayerController", None)
+    original_ungroup = getattr(Controller, "cmd_ungroup", None) if Controller else None
+    if original_ungroup is not None and not getattr(original_ungroup, "_mf_probe", False):
+        original_ungroup = _probe_wrap_async(original_ungroup, "cmd_ungroup")
+        setattr(Controller, "cmd_ungroup", original_ungroup)
+        patched += 1
+
+    log.info("shim: 组长探针已安装 (%d 处)", patched)
+    return patched > 0
+
+
 def _read_build_info() -> dict[str, str]:
     """读取构建时注入的版本信息（`/etc/mf-ma-version.env`，KEY=VALUE 每行一条）。
 
@@ -599,8 +780,10 @@ def _patch_version_page(ma_version: str, targets: Mapping[str, bool]) -> bool:
 WAKE_COMMAND = "musicflow/wake"
 WAKE_TICK_S = 5.0
 WAKE_MAX_TTL_S = 180.0
+WAKE_REPLAY_MIN_S = 15.0
 _WAKE_MASS: Any = None
 _WAKE_JOBS: dict[str, dict[str, Any]] = {}
+_WAKE_REPLAY_AT: dict[str, float] = {}
 
 
 def _wake_player_domain(player: Any) -> str:
@@ -670,6 +853,7 @@ async def _wake_sendspin(mass: Any, target: str) -> bool:
         return True  # 没装 sendspin provider，窗口无事可做
     url = target if target.startswith(("ws://", "wss://")) else (server.get_client_url(target) or "")
     if not url:
+        log.warning("shim: 唤醒目标无法解析（sendspin）%s，跳过", target)
         return True
     client_id = server.get_client_id_for_url(url)
     if client_id:
@@ -690,28 +874,34 @@ async def _wake_sendspin(mass: Any, target: str) -> bool:
 
 async def _wake_dlna(mass: Any, target: str) -> bool:
     player = _wake_find_player(mass, target, "dlna")
-    if player is None:
-        return True
-    if getattr(player, "available", False) and getattr(player, "device", None) is not None:
+    if player is not None and getattr(player, "available", False) and getattr(player, "device", None) is not None:
         return True
     provider = _wake_find_provider(mass, "dlna")
     if provider is None:
+        log.warning("shim: 唤醒目标无法解析（dlna provider 不存在）%s，跳过", target)
         return True
     # 走 300s 的那个 SSDP 周期（controller.py:46），按需提前跑一轮。
     # 只有这条路径会经 `_device_discovered` → `setup()` 正确翻 available；
     # 直接 force_poll + poll() 只会把 device 连上，available 仍是 false。
+    # 目标 player 对象还没注册时（设备从未成功 setup 过）也只能靠它建出来。
     try:
         await mass.discovery.run_provider_discovery(provider)
     except Exception as exc:  # noqa: BLE001
         log.debug("shim: wake dlna 发现失败: %s", exc)
         return False
-    return bool(getattr(player, "available", False))
+    if player is None:
+        player = _wake_find_player(mass, target, "dlna")
+    available = bool(player is not None and getattr(player, "available", False))
+    if available:
+        log.info("shim: dlna 定向发现已恢复 %s", target)
+    return available
 
 
 async def _wake_airplay(mass: Any, target: str) -> bool:
     player = _wake_find_player(mass, target, "airplay")
     provider = _wake_find_provider(mass, "airplay")
-    if player is None or provider is None:
+    if provider is None:
+        log.warning("shim: 唤醒目标无法解析（airplay provider 不存在）%s，跳过", target)
         return True
     cached = None
     for attr in ("airplay_discovery_info", "raop_discovery_info"):
@@ -720,12 +910,17 @@ async def _wake_airplay(mass: Any, target: str) -> bool:
             cached = candidate
             break
     if cached is None:
-        # 没有记录就没法定向查询，退回一次 provider 级 replay（串行、慢，
-        # 只做兜底）。
-        try:
-            await mass.discovery.run_provider_discovery(provider)
-        except Exception as exc:  # noqa: BLE001
-            log.debug("shim: wake airplay replay 失败: %s", exc)
+        # 没有 mDNS 记录（player 还没注册，或注册时没留记录）就没法定向查询，
+        # 只能退回 provider 级 replay —— 它是串行的（每台 3s），所以 15s 才
+        # 放一次，避免 5s 节拍把 replay 堆起来。
+        now = time.monotonic()
+        if now - _WAKE_REPLAY_AT.get(target, 0.0) >= WAKE_REPLAY_MIN_S:
+            _WAKE_REPLAY_AT[target] = now
+            log.info("shim: 唤醒 %s 无 mDNS 缓存，改走 provider 级 replay", target)
+            try:
+                await mass.discovery.run_provider_discovery(provider)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("shim: wake airplay replay 失败: %s", exc)
         return False
     try:
         from zeroconf import ServiceStateChange
@@ -741,6 +936,12 @@ async def _wake_airplay(mass: Any, target: str) -> bool:
             return False
         await provider.on_mdns_service_state_change(
             cached.name, ServiceStateChange.Added, fresh
+        )
+        log.info(
+            "shim: airplay 定向刷新 %s -> %s:%s",
+            target,
+            ",".join(fresh.parsed_addresses()),
+            fresh.port,
         )
         return True
     except Exception as exc:  # noqa: BLE001
@@ -766,7 +967,9 @@ async def _wake_expire(job: dict[str, Any]) -> None:
     的连接选项，才能真的回到「首连失败即放弃」的原链路。
     """
     if job["proto"] != "sendspin":
+        log.info("shim: 唤醒窗口到点 %s/%s（未上线，放弃）", job["proto"], job["target"])
         return
+    log.info("shim: 唤醒窗口到点 %s/%s（未上线，收回拨号任务）", job["proto"], job["target"])
     mass = _WAKE_MASS
     provider = _wake_find_provider(mass, "sendspin") if mass is not None else None
     server = getattr(provider, "server_api", None) if provider is not None else None
@@ -793,11 +996,18 @@ async def _wake_loop(job: dict[str, Any]) -> None:
     import asyncio as _asyncio
 
     loop = _asyncio.get_running_loop()
+    # 固定节拍：以计划时刻为基准推进，而不是「tick 耗时 + 5s」。
+    # 实测 DLNA 一轮 SSDP 本身约 4s，若把 sleep 放在 tick 之后，实际周期会变成
+    # 9s（240 抓包：23:23:25.192 → 23:23:34.195）。这里对齐到整 5s。
+    next_at = loop.time()
     try:
         while True:
-            remaining = job["deadline"] - loop.time()
-            if remaining <= 0:
+            now = loop.time()
+            if now >= job["deadline"]:
                 break
+            if now < next_at:
+                await _asyncio.sleep(min(next_at - now, job["deadline"] - now))
+                continue
             done = False
             try:
                 done = await _wake_tick(_WAKE_MASS, job["proto"], job["target"])
@@ -807,10 +1017,8 @@ async def _wake_loop(job: dict[str, Any]) -> None:
                 job["done"] = True
                 log.info("shim: 唤醒成功 proto=%s target=%s", job["proto"], job["target"])
                 break
-            remaining = job["deadline"] - loop.time()
-            if remaining <= 0:
-                break
-            await _asyncio.sleep(min(WAKE_TICK_S, remaining))
+            # 落后于计划就立即对齐到当前时刻，避免补跑堆积
+            next_at = max(next_at + WAKE_TICK_S, loop.time())
     finally:
         if not job["done"]:
             await _wake_expire(job)
@@ -821,8 +1029,9 @@ async def mf_wake(proto: str, target: str, ttl_s: int = 180) -> dict[str, Any]:
     """MA 官方扩展命令 `musicflow/wake`（`mass.register_api_command`）。
 
     :param proto: `sendspin` / `dlna` / `airplay`
-    :param target: sendspin 传 `ws://host:port/path` 或客户端 id；
-        dlna / airplay 传 MA 的 player_id（设备级或协议子播放器都认）
+    :param target: sendspin 传 `ws://host:port/path`（客户端 id 只有在该 URL 已知
+        时才能反查出来，所以建议直接给地址）；dlna / airplay 传 MA 的 player_id，
+        设备级（`up...`）与协议子播放器（`uuid:...` / `ap...`）都认
     :param ttl_s: 窗口长度（上限 180s）；传 0 表示「设备已上线，立即关窗」
     """
     import asyncio as _asyncio
@@ -907,6 +1116,8 @@ def main() -> None:
         "group_device_commands": _patch_group_device_commands(),
         "airplay_cold_lead": _patch_airplay_cold_lead(),
         "wake_api": _patch_wake_api(),
+        # 只观测不改行为；命中与否不影响 fail-fast（见下）。
+        "leader_probe": _patch_leader_probe(),
     }
     results["version_page"] = _patch_version_page(version, results)
     print(

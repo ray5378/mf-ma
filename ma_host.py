@@ -315,6 +315,31 @@ def _patch_group_device_commands() -> bool:
     return patched > 0
 
 
+def _patch_airplay_cold_lead() -> bool:
+    """缩短 AirPlay「冷启动组播」提前量，减少换歌空档。
+
+    MA 默认 AIRPLAY_COLD_GROUP_START_LEAD_MS=2500ms：每次整组起播/换曲，桥接层
+    都把音频起点排在 2.5 秒之后，实测换歌空档 ≈2.5s（240 日志 start_unix_ms
+    与 play_media 时间差正好 2500ms）。MF 的曲目都在本地 membuf 里、网络稳定，
+    这个保守值可以降下来；用 env MF_AIRPLAY_COLD_LEAD_MS 覆盖（默认 1000ms）。
+    """
+    try:
+        raw = int(os.environ.get("MF_AIRPLAY_COLD_LEAD_MS", "1000"))
+    except ValueError:
+        raw = 1000
+    lead = max(300, min(raw, 2500))
+    try:
+        from music_assistant.providers.airplay import constants, stream_session
+    except Exception as exc:  # noqa: BLE001
+        log.warning("shim: AirPlay 提前量补丁跳过: %s", exc)
+        return False
+    # stream_session 是 `from .constants import ...` 导入的，必须改它自己的模块属性。
+    setattr(constants, "AIRPLAY_COLD_GROUP_START_LEAD_MS", lead)
+    setattr(stream_session, "AIRPLAY_COLD_GROUP_START_LEAD_MS", lead)
+    log.info("shim: AirPlay 冷启动提前量 = %dms", lead)
+    return True
+
+
 def _probe_version() -> str:
     for module_name in ("music_assistant.constants", "music_assistant"):
         try:
@@ -337,6 +362,7 @@ def main() -> None:
         "sendspin": _patch_sendspin(),
         "sendspin_flac": _patch_sendspin_codec(),
         "group_device_commands": _patch_group_device_commands(),
+        "airplay_cold_lead": _patch_airplay_cold_lead(),
     }
     print(
         f"[MF_SHIM] version={version} targets={results} "

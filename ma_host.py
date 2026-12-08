@@ -22,6 +22,7 @@ import os
 import re
 import runpy
 import sys
+from functools import wraps
 from typing import Any, Mapping
 from urllib.parse import parse_qs, urlsplit
 
@@ -281,6 +282,12 @@ def _patch_group_device_commands() -> bool:
         return False
 
     def _wrap(original: Any, label: str) -> Any:
+        # ⚠️ 必须 @wraps：MA 的 `_register_api_commands` 靠 `hasattr(obj,'api_cmd')`
+        # 扫描注册 api 命令；裸函数替换会丢掉 `@api_command` 写入的 api_cmd /
+        # api_required_scope 等元数据 ⇒ players/cmd/stop、pause 直接「未注册」，
+        # 所有 stop/pause 返回 code=12 Invalid command（2026-12-08 240 真机：
+        # 流转到客户端后 MF 清了队列，MA 却因为 stop 无效把歌播完）。
+        @wraps(original)
         async def wrapper(
             self: Any, player_id: str | None = None, *args: Any, **kwargs: Any
         ) -> Any:
@@ -311,7 +318,13 @@ def _patch_group_device_commands() -> bool:
         original = getattr(PlayerController, name, None)
         if original is None or getattr(original, "_mf_group_filter", False):
             continue
-        setattr(PlayerController, name, _wrap(original, label))
+        wrapped = _wrap(original, label)
+        # 防回归护栏：MA 靠 `api_cmd` 属性扫描注册 api 命令；替换后必须仍在，
+        # 否则该命令会静默「未注册」（历史事故见 _wrap 注释）。
+        if not hasattr(wrapped, "api_cmd"):
+            log.error("shim: %s 替换后丢失 api_cmd 元数据，放弃该补丁", name)
+            continue
+        setattr(PlayerController, name, wrapped)
         patched += 1
     log.info("shim: 组成员设备侧 pause/stop 过滤已安装 (%d)", patched)
     return patched > 0

@@ -30,6 +30,10 @@ RUN set -eu; \
       COMMIT="$(git rev-parse HEAD)"; \
       SHORT="$(git rev-parse --short HEAD)"; \
       VERSION="$(git describe --tags --always 2>/dev/null || echo "$SHORT")"; \
+      if [ "$VERSION" = "$SHORT" ]; then \
+        git fetch --unshallow --tags --force --quiet 2>/dev/null || git fetch --tags --force --quiet 2>/dev/null || true; \
+        VERSION="$(git describe --tags --always 2>/dev/null || echo "$SHORT")"; \
+      fi; \
     else \
       COMMIT="unknown"; SHORT="unknown"; VERSION="dev"; \
     fi; \

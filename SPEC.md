@@ -25,7 +25,7 @@ shim 是「让 MA 能正确接管 MF 的三协议播放」的**兼容补丁集�
 | 设备命令语义 | 组成员误发命令的过滤 | `_patch_group_device_commands` |
 | 时序调参 | 冷启动提前量等经验值 | `_patch_airplay_cold_lead`、`_patch_leader_probe` |
 | 可观测性 | 版本信息页 | `_patch_version_page` |
-| 过渡补丁 | 迁移期临时存在，必须写明退场条件 | `_patch_streams`（passthrough） |
+| 过渡补丁 | 迁移期临时存在，必须写明退场条件 | **无**（`_patch_streams` 已于 2026-12-10 撤除，见 §2） |
 
 ### 1.2 禁止的补丁类型
 
@@ -34,7 +34,14 @@ shim 是「让 MA 能正确接管 MF 的三协议播放」的**兼容补丁集�
 3. **禁止**修改 MF 的队列、组定义或媒体库数据。
 4. **禁止**在 shim 内引入常驻后台任务、定时器或无界缓存（内存红线）。
 
-## 2. passthrough 补丁的退场（B 迁移）
+## 2. passthrough 补丁的退场（B 迁移）—— **已完成 2026-12-10**
+
+**现状**：`_patch_streams` 已从 `ma_host.py` 删除，`[MF_SHIM] targets` 里不再有 `passthrough`；
+MF 侧 AirPlay / DLNA / Sendspin 的 mint 全部指向 `/rest/membuf/<稳定签名>`（原始字节），
+`decorateUri` 也不再盖 `musicflow_passthrough=1`。240 真机验证：MA 日志出现
+`Start Queue Flow stream for Queue ...`，即 output plan 通路已生效。
+
+以下是当初的退场设计记录，保留作背景。
 
 `_patch_streams` 让带 `musicflow_passthrough` 的 `PlayerMedia` 直接返回原 URI，使 MA 不改写为 `/flow/` 或 `/single/`。这是**过渡手段**，代价是：
 
@@ -48,7 +55,7 @@ shim 是「让 MA 能正确接管 MF 的三协议播放」的**兼容补丁集�
 2. shim **移除** passthrough，或使其永不命中；
 3. MA 对每一路播放都走自己的 `resolve_stream_url` → `/single/` → `get_player_output_plan` → 按协议编码。
 
-**退场条件**（四项同时满足才可删）：
+**退场条件**（四项同时满足才可删）—— 2026-12-10 已全部满足并执行：
 
 - MF 侧 `/rest/airplay/stream`、`/rest/dlna/stream` 在 MA 日志里无拉取记录；
 - DLNA 真机播放通过，且 `config/players/dsp/get` 能读到该 player 的配置并实际生效；
@@ -58,7 +65,7 @@ shim 是「让 MA 能正确接管 MF 的三协议播放」的**兼容补丁集�
 ## 3. 改动纪律
 
 - 每个补丁必须：`_patch_xxx()` 幂等、失败可观测（返回 bool 并汇总到启动日志 `[MF_SHIM] targets={...}`）、单独可关。
-- 「passthrough 失败直接退出（exit 2）」的规则在 B 迁移期间保持，退场时一并删除。
+- ~~「passthrough 失败直接退出（exit 2）」的规则在 B 迁移期间保持，退场时一并删除。~~ **已随补丁一并删除**，同时 CI Smoke 增加了「`passthrough` 不得回潮」的反向断言。
 - 新增补丁必须在本文件 §1.1 登记类型与理由。
 - 修改 MA 内部 API 时，必须记录**适用的 MA 版本范围**（当前验证到 `2.10.15`），并在版本页显示命中状态。
 - 自有配置只能写 `/data/mf-shim/`，不得写镜像内路径（容器重建即丢）。

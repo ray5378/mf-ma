@@ -1,8 +1,10 @@
 """MA sidecar 兼容 shim（在 MA 进程内、MA 启动前执行）。
 
 职责（迁移方案 D1 / 4.1）：
-1. passthrough：带 `musicflow_passthrough` 的 PlayerMedia 直接返回原 URI，
-   不让 MA 改写为 `/flow/...` / `/single/...`；
+1. passthrough：**已撤除（B 方案 2026-12-10）**。原先是让带 `musicflow_passthrough`
+   的 PlayerMedia 原样返回 URI、跳过 MA 的 `/flow/...` / `/single/...`。但 `/flow/`
+   正是 MA 应用 output plan（解码 → DSP → 编码）的地方，跳过它等于把音色等处理
+   废掉。现在 MF 只交原始字节，MA 走自己的标准播放通路。
 2. DIDL MIME：修正 DLNA `protocolInfo`，保留 MusicFlow 的 `audio/flac` /
    `audio/mpeg` 与 0170 flags；
 3. 广告抑制：关闭 MA `_mass._tcp`、DACP/Sendspin 服务广告；MusicFlow 是唯一广告方；
@@ -54,9 +56,16 @@ def _is_musicflow_url(uri: str) -> bool:
     if PASSTHROUGH_KEY in parse_qs(parts.query):
         return True
     lowered = parts.path.lower()
+    # `/rest/membuf/`：B 方案（2026-12-10）后三条协议的统一出流地址（原始字节）。
+    # 它仍是 MF 的流，DIDL MIME / flags 修正照样要套上。
     return any(
         marker in lowered
-        for marker in ("/rest/airplay/stream/", "/rest/dlna/stream/", "/rest/sendspin/")
+        for marker in (
+            "/rest/membuf/",
+            "/rest/airplay/stream/",
+            "/rest/dlna/stream/",
+            "/rest/sendspin/",
+        )
     )
 
 
@@ -78,38 +87,6 @@ def _dlna_mime(media: Any, url: str | None = None) -> str:
         if values:
             return values[0]
     return ""
-
-
-def _patch_streams() -> bool:
-    for module_name in (
-        "music_assistant.controllers.streams",
-        "music_assistant.controllers.streams.controller",
-    ):
-        try:
-            module = importlib.import_module(module_name)
-        except Exception:  # noqa: BLE001
-            continue
-        controller = getattr(module, "StreamsController", None)
-        if controller is None or not hasattr(controller, "resolve_stream_url"):
-            continue
-        original = controller.resolve_stream_url
-
-        async def resolve_stream_url(self: Any, *args: Any, **kwargs: Any) -> str:
-            media = kwargs.get("media")
-            if media is None and len(args) >= 2:
-                media = args[1]
-            elif media is None and args:
-                media = args[0]
-            if _is_musicflow_media(media):
-                return str(getattr(media, "uri", "") or "")
-            return await original(self, *args, **kwargs)
-
-        resolve_stream_url._mf_shim = True  # type: ignore[attr-defined]
-        controller.resolve_stream_url = resolve_stream_url
-        log.info("shim: passthrough 已安装 (%s)", module_name)
-        return True
-    log.error("shim: 未找到 StreamsController.resolve_stream_url")
-    return False
 
 
 def _patch_didl() -> bool:
@@ -1108,7 +1085,6 @@ def _patch_wake_api() -> bool:
 def main() -> None:
     version = _probe_version()
     results = {
-        "passthrough": _patch_streams(),
         "didl": _patch_didl(),
         "discovery": _patch_discovery(),
         "sendspin": _patch_sendspin(),
@@ -1128,10 +1104,9 @@ def main() -> None:
         f"api_max={os.environ.get('MF_MA_API_MAX', '')}",
         flush=True,
     )
-    if not results["passthrough"]:
-        # fail-fast：不允许「看似启动成功但流被 MA 改写」。
-        print("[MF_SHIM] passthrough patch failed, aborting", file=sys.stderr, flush=True)
-        raise SystemExit(2)
+    # [B 方案 2026-12-10] 这里原先有一条 passthrough 的 fail-fast（patch 没装上就退出）。
+    # 该 patch 已撤除：它把 MA 的 `/flow/` 通路整个跳过，连带跳过了 output plan
+    # （解码 → DSP → 编码）—— 音色在 MA 侧永远是死的。撤掉之后 MA 走标准播放通路。
     runpy.run_module("music_assistant", run_name="__main__", alter_sys=True)
 
 

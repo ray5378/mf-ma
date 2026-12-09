@@ -8,7 +8,7 @@ MusicFlow 专用的 Music Assistant sidecar 镜像：**官方 MA 镜像原样不
 
 | 补丁 | 作用 | 原因 |
 |---|---|---|
-| 流直通（**过渡，见 SPEC §2**） | 带 `musicflow_passthrough` 的 `PlayerMedia`，`StreamsController.resolve_stream_url` 直接返回原 URI | 迁移期不让 MA 改写 MF 的 URL。**代价：MA 的 per-player DSP 对 DLNA 不生效、AirPlay 叠双层 EQ。B 迁移后移除**；架构边界见 `SPEC.md` |
+| ~~流直通~~ **已撤除（2026-12-10）** | ~~带 `musicflow_passthrough` 的 `PlayerMedia`，`resolve_stream_url` 直接返回原 URI~~ | B 迁移已完成：MF 只交原始字节（`/rest/membuf`），MA 必须走自己的 `/flow/` 出流，output plan（解码 → DSP → 编码）才生效。撤除前那两个代价（MA 侧 DSP 不生效、AirPlay 双层 EQ）随之消失。见 `SPEC.md` §2 |
 | DIDL MIME | 修正 DLNA `protocolInfo` 里的 MIME（`audio/flac`、`audio/mpeg`），并把 `DLNA.ORG_FLAGS=0150` 改为 `0170` | DLNA 设备识别与拖动依赖正确的 MIME/标志 |
 | 关闭 `_mass._tcp` 广告 | `DiscoveryController._register_mass_service` 置空 | 避免和 MusicFlow 抢发现入口；MusicFlow 是唯一广告方 |
 | 关闭 Sendspin 服务广告 | `SendspinServer.start_server(advertise_addresses=[])` | 保留客户端发现，不对外宣告 MA 的 Sendspin 服务 |
@@ -17,7 +17,7 @@ MusicFlow 专用的 Music Assistant sidecar 镜像：**官方 MA 镜像原样不
 | AirPlay 提前量 | `AIRPLAY_COLD_GROUP_START_LEAD_MS` 默认 2500ms → 1000ms（`MF_AIRPLAY_COLD_LEAD_MS` 可调） | 缩短换歌空档 |
 | 版本信息页 | 给 MA webserver 挂免登录 `GET /mf/version`，展示 MF-MA 版本/commit/构建时间 + MA 上游版本 + 各补丁状态；加 `?format=json` 返回 JSON | 便于确认线上跑的是哪一版 |
 
-启动日志会打印一行 `[MF_SHIM] version=... targets={...} mf_version=... mf_commit=...`。**passthrough 补丁失败会直接退出（exit 2）**，不允许“看似启动成功但流被改写”。目前验证到 MA `2.10.15`。
+启动日志会打印一行 `[MF_SHIM] version=... targets={...} mf_version=... mf_commit=...`。**任一核心补丁没命中都体现在 `targets` 里**，CI 的 Smoke 会拦。`passthrough` 已撤除，`targets` 里不再有这一项。目前验证到 MA `2.10.15`。
 
 ## 版本信息页
 
@@ -55,7 +55,7 @@ services:
   - `MF_MA_TOKEN=<在 MA 里生成>`
   - `MF_MA_CONTROL=on`
   - `MF_ADVERTISE=0`（广告由 MusicFlow 负责）
-- 想升级 MA：**不用改版本号**，重新跑一次 workflow（push 本仓库或手动 dispatch）即可，默认产出 `:latest`；CI 的 Smoke 会校验 5 个核心补丁（`passthrough/didl/discovery/sendspin/sendspin_flac`）是否都命中，不中直接红。
+- 想升级 MA：**不用改版本号**，重新跑一次 workflow（push 本仓库或手动 dispatch）即可，默认产出 `:latest`；CI 的 Smoke 会校验 4 个核心补丁（`didl/discovery/sendspin/sendspin_flac`）是否都命中，并反向断言 `passthrough` 不再出现（防止补丁回潮），不中直接红。
 
 ## 构建
 

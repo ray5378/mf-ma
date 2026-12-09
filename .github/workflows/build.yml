@@ -51,7 +51,8 @@ jobs:
           cache-to: type=gha,mode=max
 
       # 构建成功 ≠ shim 在新 MA 版本上真的命中。这里用 --help 让 MA 解析完参数即退出，
-      # 只验证 shim 的 5 个补丁目标；任一补丁没命中就让 CI 红。
+      # 只验证 shim 的 4 个补丁目标；任一补丁没命中就让 CI 红。
+      # passthrough 已随 B 迁移撤除（见 SPEC.md §2），下面额外反向断言它不得回潮。
       - name: Smoke test shim targets
         run: |
           set -euo pipefail
@@ -65,11 +66,16 @@ jobs:
           done
           OUT=$(docker run --rm --platform linux/amd64 "$IMAGE" --help 2>&1 || true)
           echo "$OUT" | grep -m1 '\[MF_SHIM\]' || true
-          for name in passthrough didl discovery sendspin sendspin_flac; do
+          for name in didl discovery sendspin sendspin_flac; do
             echo "$OUT" | grep -qF "'$name': True" || {
               echo "shim 补丁未命中: $name"
               echo "$OUT"
               exit 1
             }
           done
+          if echo "$OUT" | grep -qF "'passthrough': True"; then
+            echo "passthrough 补丁已随 B 迁移撤除，不得回潮"
+            echo "$OUT"
+            exit 1
+          fi
           echo "shim targets ok"

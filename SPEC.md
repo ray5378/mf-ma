@@ -1,0 +1,74 @@
+# mf-ma 技术契约规范（SPEC）
+
+> 本仓库是 MusicFlow 与 Music Assistant 之间的兼容层（shim），也是**唯一**允许修改 MA 运行行为的地方。
+> 本文件定义 shim 的职责边界与补丁准入规则，与 MusicFlow 主仓 `SPEC.md` §1.9 配套阅读。
+
+## 0. 架构前提
+
+**MF 管源，MA 管播。**
+
+- MusicFlow 负责：媒体库、队列权威、组定义与编排、元数据，并只向 MA 提供**原始媒体字节**（`/rest/membuf/<stableToken>`）；
+- Music Assistant 负责：解码、DSP（音色 / 响度 / 采样率）、按协议编码、推流（AirPlay / DLNA / Sendspin）、设备发现与组内同步。
+
+因此 **shim 不得把音频处理搬回 MusicFlow**，也不得替代 MA 做解码 / 编码 / 滤镜。
+
+## 1. shim 的定位
+
+shim 是「让 MA 能正确接管 MF 的三协议播放」的**兼容补丁集合**，不是第二个播放引擎。
+
+### 1.1 允许的补丁类型
+
+| 类型 | 说明 | 现有实例 |
+| --- | --- | --- |
+| 协议兼容 | 修正 MA 对 MF 源的 MIME / DIDL / 格式协商 | `_patch_didl`、`_patch_sendspin_codec` |
+| 发现边界 | 避免 MA 与 MF 抢发现入口 | `_patch_discovery`、`_patch_sendspin`（广告抑制） |
+| 设备命令语义 | 组成员误发命令的过滤 | `_patch_group_device_commands` |
+| 时序调参 | 冷启动提前量等经验值 | `_patch_airplay_cold_lead`、`_patch_leader_probe` |
+| 可观测性 | 版本信息页 | `_patch_version_page` |
+| 过渡补丁 | 迁移期临时存在，必须写明退场条件 | `_patch_streams`（passthrough） |
+
+### 1.2 禁止的补丁类型
+
+1. **禁止**在 shim 里实现 DSP、响度归一化、EQ、重采样或编码 —— 这些归 MA 自己的 `config/players/dsp/*` 与 output plan。
+2. **禁止**让 MA 绕过自己的 `get_player_output_plan` 出流，即不得用 passthrough 把一个「已经过 MF 处理的音频流」直接塞给设备。
+3. **禁止**修改 MF 的队列、组定义或媒体库数据。
+4. **禁止**在 shim 内引入常驻后台任务、定时器或无界缓存（内存红线）。
+
+## 2. passthrough 补丁的退场（B 迁移）
+
+`_patch_streams` 让带 `musicflow_passthrough` 的 `PlayerMedia` 直接返回原 URI，使 MA 不改写为 `/flow/` 或 `/single/`。这是**过渡手段**，代价是：
+
+- MA 的 per-player DSP 对 DLNA 完全不生效（设备直拉 MF 的流，不经 MA 出流）；
+- AirPlay 上 MF 与 MA 双层 EQ，重采样后曲线漂移；
+- 音色配置在两个系统里各存一套，互不同步。
+
+**B 迁移完成后**：
+
+1. MF 三协议 mint 统一指向 `/rest/membuf`（原始字节 + Range + 稳定签名）；
+2. shim **移除** passthrough，或使其永不命中；
+3. MA 对每一路播放都走自己的 `resolve_stream_url` → `/single/` → `get_player_output_plan` → 按协议编码。
+
+**退场条件**（四项同时满足才可删）：
+
+- MF 侧 `/rest/airplay/stream`、`/rest/dlna/stream` 在 MA 日志里无拉取记录；
+- DLNA 真机播放通过，且 `config/players/dsp/get` 能读到该 player 的配置并实际生效；
+- AirPlay 真机播放通过，无重复 EQ；
+- Sendspin 真机播放通过（它已是目标形态，作为回归基线）。
+
+## 3. 改动纪律
+
+- 每个补丁必须：`_patch_xxx()` 幂等、失败可观测（返回 bool 并汇总到启动日志 `[MF_SHIM] targets={...}`）、单独可关。
+- 「passthrough 失败直接退出（exit 2）」的规则在 B 迁移期间保持，退场时一并删除。
+- 新增补丁必须在本文件 §1.1 登记类型与理由。
+- 修改 MA 内部 API 时，必须记录**适用的 MA 版本范围**（当前验证到 `2.10.15`），并在版本页显示命中状态。
+- 自有配置只能写 `/data/mf-shim/`，不得写镜像内路径（容器重建即丢）。
+
+## 4. 与 MF 主仓的对应
+
+| mf-ma 关注点 | MF 主仓位置 |
+| --- | --- |
+| 架构职责边界 | `SPEC.md` §1.9 |
+| 原始源端点 | `backend/src/routes/rest/index.ts` → `/rest/membuf/:token` |
+| MA 客户端封装 | `backend/src/services/ma/` |
+| 音色下发 | `backend/src/services/ma/dsp.ts`（B 迁移新增） |
+| 迁移方案 | `docs/MA渲染器复用-最终迁移方案.md` |

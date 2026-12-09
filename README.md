@@ -8,7 +8,7 @@ MusicFlow 专用的 Music Assistant sidecar 镜像：**官方 MA 镜像原样不
 
 | 补丁 | 作用 | 原因 |
 |---|---|---|
-| 流直通 | 带 `musicflow_passthrough` 的 `PlayerMedia`，`StreamsController.resolve_stream_url` 直接返回原 URI | 不让 MA 把 MusicFlow 的流改写成 `/flow/...` 或再转码一层 |
+| 流直通（**过渡，见 SPEC §2**） | 带 `musicflow_passthrough` 的 `PlayerMedia`，`StreamsController.resolve_stream_url` 直接返回原 URI | 迁移期不让 MA 改写 MF 的 URL。**代价：MA 的 per-player DSP 对 DLNA 不生效、AirPlay 叠双层 EQ。B 迁移后移除**；架构边界见 `SPEC.md` |
 | DIDL MIME | 修正 DLNA `protocolInfo` 里的 MIME（`audio/flac`、`audio/mpeg`），并把 `DLNA.ORG_FLAGS=0150` 改为 `0170` | DLNA 设备识别与拖动依赖正确的 MIME/标志 |
 | 关闭 `_mass._tcp` 广告 | `DiscoveryController._register_mass_service` 置空 | 避免和 MusicFlow 抢发现入口；MusicFlow 是唯一广告方 |
 | 关闭 Sendspin 服务广告 | `SendspinServer.start_server(advertise_addresses=[])` | 保留客户端发现，不对外宣告 MA 的 Sendspin 服务 |

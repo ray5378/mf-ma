@@ -36,6 +36,22 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Compute image tags
+        id: image_tags
+        run: |
+          set -euo pipefail
+          {
+            echo "tags<<__TAGS__"
+            echo "ghcr.io/${{ github.repository_owner }}/mf-ma:latest"
+            echo "ghcr.io/${{ github.repository_owner }}/mf-ma:sha-${{ github.sha }}"
+            # tag 触发时额外打版本号标签(0.2.0 / v0.2.0)：latest 跟着 main 走，只有版本标签才是「发出去的这一版」
+            if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+              echo "ghcr.io/${{ github.repository_owner }}/mf-ma:${GITHUB_REF_NAME#v}"
+              echo "ghcr.io/${{ github.repository_owner }}/mf-ma:${GITHUB_REF_NAME}"
+            fi
+            echo "__TAGS__"
+          } >> "$GITHUB_OUTPUT"
+
       - uses: docker/build-push-action@v7
         with:
           context: .
@@ -44,14 +60,12 @@ jobs:
           pull: true
           build-args: |
             MA_IMAGE_TAG=${{ env.MA_IMAGE_TAG }}
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/mf-ma:latest
-            ghcr.io/${{ github.repository_owner }}/mf-ma:sha-${{ github.sha }}
+          tags: ${{ steps.image_tags.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       # 构建成功 ≠ shim 在新 MA 版本上真的命中。这里用 --help 让 MA 解析完参数即退出，
-      # 只验证 shim 的 4 个补丁目标；任一补丁没命中就让 CI 红。
+      # 只验证 shim 的核心补丁目标；任一补丁没命中就让 CI 红。
       # passthrough 已随 B 迁移撤除（见 SPEC.md §2），下面额外反向断言它不得回潮。
       - name: Smoke test shim targets
         run: |
@@ -66,7 +80,7 @@ jobs:
           done
           OUT=$(docker run --rm --platform linux/amd64 "$IMAGE" --help 2>&1 || true)
           echo "$OUT" | grep -m1 '\[MF_SHIM\]' || true
-          for name in didl discovery sendspin sendspin_flac; do
+          for name in didl discovery sendspin sendspin_flac universal_set_members; do
             echo "$OUT" | grep -qF "'$name': True" || {
               echo "shim 补丁未命中: $name"
               echo "$OUT"

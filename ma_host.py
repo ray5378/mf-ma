@@ -12,7 +12,10 @@
    上线即停、最长 180s；
 5. 版本探针：打印 MA 版本与 shim 目标是否命中，供 MusicFlow 契约测试读取；
 6. 组长探针：只记日志不改行为——换主两个入口、移除受理、桥起流放弃各埋一条，
-   用来判定「组长断电」走的是无缝换主还是能力表校验循环（见 `_patch_leader_probe`）。
+   用来判定「组长断电」走的是无缝换主还是能力表校验循环（见 `_patch_leader_probe`）；
+7. UniversalPlayer.set_members 转发：MA 的 universal player 聚合了 set_members 能力
+   却没实现 ⇒ 组内单台设备直投时整条 play_media 失败；补丁把成员 id 映射到同协议
+   子播放器后转交其 set_members（见 `_patch_universal_set_members`）。
 
 启动方式：官方镜像 ENTRYPOINT 替换为 `python /ma_host.py`，脚本最后 `runpy`
 启动 MA 自身入口。
@@ -1052,6 +1055,141 @@ async def mf_wake(proto: str, target: str, ttl_s: int = 180) -> dict[str, Any]:
     return {"ok": True, "active": True, "ttl_s": ttl}
 
 
+def _patch_universal_set_members() -> bool:
+    """给 UniversalPlayer 补上 set_members 转发（组内单台设备直投的必要条件）。
+
+    背景（240 实测 2026-12-11）：
+    对「已在组内」的单台设备直接 play_media 时，MA 的
+    `_release_player_for_play_media` 走 `cmd_ungroup`（该设备 state.synced_to =
+    组长），组长是 UniversalPlayer，于是 `_handle_set_members` 把它当 native parent
+    调 `set_members`。问题在于 UniversalPlayer 的 `supported_features` 是**从活动
+    输出协议播放器聚合**来的（所以对外声明有 set_members），但它自己没实现 ——
+    落到 `Player.set_members` 的 NotImplementedError：
+
+        Calling set_members on native player esp32-player2 with add=[], remove=['upf61d7e4a']
+        WARNING player_queues/play_media: set_members needs to be implemented when
+                PlayerFeature.SET_MEMBERS is set
+
+    MA 2.10.15 的 `ProtocolBackedPlayer` 只转发 play/pause/seek/shuffle/repeat，
+    没有 set_members —— 这是 MA 对「universal player 当同步组长」这一组合的缺口。
+
+    shim 的做法：把 add/remove 的成员 id 映射成**与活动输出协议同域**的协议子播放器
+    id（Universal Player 的 output protocol 就是同域子播放器，如 HiVi 的
+    `spb_00226cffa0c0`），再交给该协议播放器自己的 set_members 执行。协议播放器
+    不认识 universal 层的 id（`sendspin` provider 里直接 `cast(SendspinPlayer)`），
+    所以这层映射是必须的，不能把 id 原样传下去。
+
+    失败/无法映射时只记日志、**不抛异常**：让 outer 的 play_media 继续（宁可留在组内
+    响，也不要把整条起播打断 —— MA 里 5s 的 wait_for_player_update 超时会连带失败）。
+    """
+    try:
+        from music_assistant.models.player import PlayerFeature
+        from music_assistant.providers.universal_player.player import UniversalPlayer
+    except Exception as exc:  # noqa: BLE001
+        log.warning("shim: UniversalPlayer set_members 补丁跳过: %s", exc)
+        return False
+    if getattr(UniversalPlayer, "_mf_universal_set_members", False):
+        return True
+
+    def _domain(player: Any) -> str | None:
+        return getattr(getattr(player, "provider", None), "domain", None)
+
+    def _features(player: Any) -> set[Any]:
+        feats = getattr(player, "supported_features", None)
+        if not feats:
+            feats = getattr(getattr(player, "state", None), "supported_features", None)
+        return set(feats or ())
+
+    def _protocol_ids(player: Any) -> list[str]:
+        return list(getattr(player, "_protocol_player_ids", None) or ())
+
+    def _pick_delegate(outer: Any) -> Any:
+        """本机当前承载音频的协议播放器（组同步的真正执行者）。"""
+        delegate = outer._get_active_output_protocol_player()
+        if delegate is not None:
+            return delegate
+        # 没有显式活动输出协议时（未起播/刚重建），退化成「第一个能 set_members 的协议子播放器」
+        for pid in outer._backing_protocol_player_ids():
+            proto = outer.mass.players.get_player(pid)
+            if proto is not None and PlayerFeature.SET_MEMBERS in _features(proto):
+                return proto
+        return None
+
+    def _map_member(mass: Any, delegate: Any, member_id: str) -> str | None:
+        """成员 id → 与 delegate 同协议域的播放器 id。"""
+        member = mass.players.get_player(member_id)
+        if member is None or member.player_id == delegate.player_id:
+            return None
+        domain = _domain(delegate)
+        if domain is not None and _domain(member) == domain:
+            return member.player_id
+        # Universal Player 包装层：优先用它当前的活动输出协议，再退回同域协议子播放器
+        out = getattr(member, "active_output_protocol", None)
+        if out and out != "native":
+            proto = mass.players.get_player(out)
+            if proto is not None and _domain(proto) == domain:
+                return proto.player_id
+        for pid in _protocol_ids(member):
+            proto = mass.players.get_player(pid)
+            if proto is not None and _domain(proto) == domain:
+                return proto.player_id
+        return None
+
+    async def set_members(
+        self: Any,
+        player_ids_to_add: list[str] | None = None,
+        player_ids_to_remove: list[str] | None = None,
+    ) -> None:
+        if getattr(self, "_mf_set_members_busy", False):
+            # 防重入：delegate 若又回头调到本对象，直接放弃（绝不死循环）
+            return
+        self._mf_set_members_busy = True
+        try:
+            delegate = _pick_delegate(self)
+            if delegate is None or PlayerFeature.SET_MEMBERS not in _features(delegate):
+                self.logger.debug(
+                    "MF: universal %s 没有可用的协议播放器执行 set_members，忽略 add=%s remove=%s",
+                    self.player_id,
+                    player_ids_to_add,
+                    player_ids_to_remove,
+                )
+                return
+            add = [pid for pid in (_map_member(self.mass, delegate, m) for m in (player_ids_to_add or ())) if pid]
+            remove = [
+                pid for pid in (_map_member(self.mass, delegate, m) for m in (player_ids_to_remove or ())) if pid
+            ]
+            if not add and not remove:
+                self.logger.warning(
+                    "MF: universal %s set_members 无可映射成员，ignored add=%s remove=%s",
+                    self.player_id,
+                    player_ids_to_add,
+                    player_ids_to_remove,
+                )
+                return
+            self.logger.info(
+                "MF: universal %s 转发 set_members → %s add=%s remove=%s",
+                self.player_id,
+                delegate.player_id,
+                add,
+                remove,
+            )
+            await delegate.set_members(
+                player_ids_to_add=add or None,
+                player_ids_to_remove=remove or None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            # 绝不让这个补丁把起播打断：记录后放行（设备可能仍在组内，但声音照响）
+            self.logger.warning("MF: universal set_members 转发失败: %s", exc)
+        finally:
+            self._mf_set_members_busy = False
+
+    set_members._mf_universal_set_members = True  # type: ignore[attr-defined]
+    UniversalPlayer.set_members = set_members  # type: ignore[method-assign]
+    UniversalPlayer._mf_universal_set_members = True  # type: ignore[attr-defined]
+    log.info("shim: UniversalPlayer.set_members 转发补丁已安装")
+    return True
+
+
 def _patch_wake_api() -> bool:
     """注册 `musicflow/wake`。用 MA 官方扩展点，不包装任何业务逻辑。
 
@@ -1091,6 +1229,7 @@ def main() -> None:
         "sendspin_flac": _patch_sendspin_codec(),
         "group_device_commands": _patch_group_device_commands(),
         "airplay_cold_lead": _patch_airplay_cold_lead(),
+        "universal_set_members": _patch_universal_set_members(),
         "wake_api": _patch_wake_api(),
         # 只观测不改行为；命中与否不影响 fail-fast（见下）。
         "leader_probe": _patch_leader_probe(),

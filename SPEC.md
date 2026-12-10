@@ -23,6 +23,7 @@ shim 是「让 MA 能正确接管 MF 的三协议播放」的**兼容补丁集�
 | 协议兼容 | 修正 MA 对 MF 源的 MIME / DIDL / 格式协商 | `_patch_didl`、`_patch_sendspin_codec` |
 | 发现边界 | 避免 MA 与 MF 抢发现入口 | `_patch_discovery`、`_patch_sendspin`（广告抑制） |
 | 设备命令语义 | 组成员误发命令的过滤 | `_patch_group_device_commands` |
+| 设备命令语义 | MA 自身缺口：Universal Player 声明了 `set_members` 但未实现，组内单台设备直投时整条 `play_media` 失败 —— 把成员 id 映射到同协议子播放器后转交其 `set_members` | `_patch_universal_set_members` |
 | 时序调参 | 冷启动提前量等经验值 | `_patch_airplay_cold_lead`、`_patch_leader_probe` |
 | 可观测性 | 版本信息页 | `_patch_version_page` |
 | 过渡补丁 | 迁移期临时存在，必须写明退场条件 | **无**（`_patch_streams` 已于 2026-12-10 撤除，见 §2） |

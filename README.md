@@ -14,6 +14,7 @@ MusicFlow 专用的 Music Assistant sidecar 镜像：**官方 MA 镜像原样不
 | 关闭 Sendspin 服务广告 | `SendspinServer.start_server(advertise_addresses=[])` | 保留客户端发现，不对外宣告 MA 的 Sendspin 服务 |
 | Sendspin 强制 FLAC | 覆盖 `PlayerV1Role._ensure_preferred_format`，优先选 FLAC | MA 默认 32bit float PCM/48k 实测约 3.1Mbps，ESP32 端 TCP 背压后 WebSocket 1006 断开；FLAC 约 1Mbps |
 | 组成员命令过滤 | 未认证且目标在组内的 `pause`/`stop` 一律忽略 | 成员切输入时设备侧发 STOP，MA 会重定向成停整组 |
+| 组成员 `set_members` | Universal Player（协议包装层）声明了 `SET_MEMBERS` 能力却没实现转发：把成员 id 映射到同协议域子播放器，再交给其**官方** `set_members` 执行 | 对「已在组内」的单台设备直投时 MA 先 ungroup，组长是 UniversalPlayer ⇒ 落到基类 `NotImplementedError`，整条 `play_media` 连带失败（MA 2.10.15 实测）。补的是 MA 官方同一转发模式漏掉的那一个方法，执行仍是官方实现 |
 | AirPlay 提前量 | `AIRPLAY_COLD_GROUP_START_LEAD_MS` 默认 2500ms → 1000ms（`MF_AIRPLAY_COLD_LEAD_MS` 可调） | 缩短换歌空档 |
 | 版本信息页 | 给 MA webserver 挂免登录 `GET /mf/version`，展示 MF-MA 版本/commit/构建时间 + MA 上游版本 + 各补丁状态；加 `?format=json` 返回 JSON | 便于确认线上跑的是哪一版 |
 
@@ -34,6 +35,7 @@ MusicFlow 专用的 Music Assistant sidecar 镜像：**官方 MA 镜像原样不
 
 - `ghcr.io/ray5378/mf-ma:latest`：**默认**，基础镜像跟随官方 MA `latest`，每次构建自动刷新（不用改版本号）
 - `ghcr.io/ray5378/mf-ma:sha-<commit>`：对应本仓库某次提交，便于追溯
+- `ghcr.io/ray5378/mf-ma:<version>` / `:v<version>`（如 `0.2.0` / `v0.2.0`）：**发版标签**，由 `v*` tag 触发构建，内容固定 —— 生产钉版本用这个，`latest` 会随 main 前进
 - 需要钉死上游版本时：手动 dispatch 时填 `ma_tag`（如 `2.10.15`），或本地 `--build-arg MA_IMAGE_TAG=2.10.15`
 
 ## 用法
@@ -41,7 +43,7 @@ MusicFlow 专用的 Music Assistant sidecar 镜像：**官方 MA 镜像原样不
 ```yaml
 services:
   ma:
-    image: ghcr.io/ray5378/mf-ma:2.10.15
+    image: ghcr.io/ray5378/mf-ma:0.2.0   # 本仓发版标签；上游 MA 版本在构建时由 ma_tag 决定
     restart: unless-stopped
     network_mode: host
     volumes:
@@ -55,7 +57,7 @@ services:
   - `MF_MA_TOKEN=<在 MA 里生成>`
   - `MF_MA_CONTROL=on`
   - `MF_ADVERTISE=0`（广告由 MusicFlow 负责）
-- 想升级 MA：**不用改版本号**，重新跑一次 workflow（push 本仓库或手动 dispatch）即可，默认产出 `:latest`；CI 的 Smoke 会校验 4 个核心补丁（`didl/discovery/sendspin/sendspin_flac`）是否都命中，并反向断言 `passthrough` 不再出现（防止补丁回潮），不中直接红。
+- 想升级 MA：**不用改版本号**，重新跑一次 workflow（push 本仓库或手动 dispatch）即可，默认产出 `:latest`；CI 的 Smoke 会校验 5 个核心补丁（`didl/discovery/sendspin/sendspin_flac/universal_set_members`）是否都命中，并反向断言 `passthrough` 不再出现（防止补丁回潮），不中直接红。
 
 ## 构建
 
@@ -63,7 +65,7 @@ services:
 
 1. `docker buildx build` 以 `MA_IMAGE_TAG`（默认 `latest`）为基础镜像；
 2. 产出 `linux/amd64` + `linux/arm64` 多架构镜像；
-3. 推到 `ghcr.io/<repo_owner>/mf-ma`，默认 tag 为 `latest` 与 `sha-<commit>`；
+3. 推到 `ghcr.io/<repo_owner>/mf-ma`，默认 tag 为 `latest` 与 `sha-<commit>`；**打 `v*` tag 时额外推 `:<version>` 与 `:v<version>`**（发版标签，内容固定）；
 4. 拉回刚推送的镜像跑 `--help`，断言 5 个 shim 补丁全部命中。
 
 本地构建：

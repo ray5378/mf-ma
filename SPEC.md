@@ -24,7 +24,8 @@ shim 是「让 MA 能正确接管 MF 的三协议播放」的**兼容补丁集�
 | 发现边界 | 避免 MA 与 MF 抢发现入口 | `_patch_discovery`、`_patch_sendspin`（广告抑制） |
 | 设备命令语义 | 组成员误发命令的过滤 | `_patch_group_device_commands` |
 | 设备命令语义 | MA 自身缺口：Universal Player 声明了 `set_members` 但未实现，组内单台设备直投时整条 `play_media` 失败 —— 把成员 id 映射到同协议子播放器后转交其 `set_members` | `_patch_universal_set_members` |
-| 时序调参 | 冷启动提前量等经验值 | `_patch_airplay_cold_lead`、`_patch_leader_probe` |
+| 时序观测 | 只记日志、不改行为的换主路径探针 | `_patch_leader_probe` |
+| 时序调参 | 冷启动提前量等经验值 | **无**（`_patch_airplay_cold_lead` 已于 2026-12-11 撤除：AirPlay 冷启动提前量回 MA 官方 `AIRPLAY_COLD_GROUP_START_LEAD_MS=2500`，不再有 `MF_AIRPLAY_COLD_LEAD_MS`） |
 | 可观测性 | 版本信息页 | `_patch_version_page` |
 | 过渡补丁 | 迁移期临时存在，必须写明退场条件 | **无**（`_patch_streams` 已于 2026-12-10 撤除，见 §2） |
 
@@ -68,6 +69,7 @@ MF 侧 AirPlay / DLNA / Sendspin 的 mint 全部指向 `/rest/membuf/<稳定签�
 - 每个补丁必须：`_patch_xxx()` 幂等、失败可观测（返回 bool 并汇总到启动日志 `[MF_SHIM] targets={...}`）、单独可关。
 - ~~「passthrough 失败直接退出（exit 2）」的规则在 B 迁移期间保持，退场时一并删除。~~ **已随补丁一并删除**，同时 CI Smoke 增加了「`passthrough` 不得回潮」的反向断言。
 - 新增补丁必须在本文件 §1.1 登记类型与理由。
+- **参数默认值口径（2026-12-11 定）**：凡 MA 官方已有同名常量/默认值的行为参数，shim **不得**私有覆盖，也**不得**为此另设 `MF_*` 环境变量。想偏离必须先在 §1.1 登记 deviation（写明 MA 出处行号、偏离幅度、退场条件），否则一律按官方值跑。`MF_AIRPLAY_COLD_LEAD_MS` 就是违反这条的反面例子：默认压到 1000ms、生产却用 env 顶回 2500ms，等于多一个变量换来零收益。
 - 修改 MA 内部 API 时，必须记录**适用的 MA 版本范围**（当前验证到 `2.10.15`），并在版本页显示命中状态。
 - 自有配置只能写 `/data/mf-shim/`，不得写镜像内路径（容器重建即丢）。
 

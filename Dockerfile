@@ -2,8 +2,8 @@
 #
 # 与官方镜像的差别：
 #   1. ENTRYPOINT 换成 mf-entrypoint.sh，在 MA 进程内、MA 启动前注入 ma_host.py
-#      的兼容补丁（流直通 / DIDL MIME / 关闭 MA 广告 / 关闭 Sendspin 广告 /
-#      Sendspin 强制 FLAC / 组成员命令过滤 / AirPlay 提前量 / 版本信息页）；
+#      的兼容补丁（DIDL MIME / 关闭 MA 广告 / 关闭 Sendspin 广告 /
+#      Sendspin 强制 FLAC / 组成员命令过滤 / 组成员 set_members / 版本信息页）；
 #   2. 多阶段构建从仓库 .git 读出版本号与 commit，写入 /etc/mf-ma-version.env，
 #      供 shim 的 `/mf/version` 页面展示（不需要 CI 传 build-arg）。
 #

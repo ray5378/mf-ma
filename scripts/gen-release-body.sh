@@ -56,7 +56,12 @@ if [ -n "${DIGEST}" ]; then
   echo "  - manifest digest：\`${DIGEST}\`"
 fi
 echo "- \`ghcr.io/${OWNER}/mf-ma:latest\`：跟随 main，**不代表本版**（main 与 tag 并行构建时 digest 会不同）"
-echo "- 基底：\`ghcr.io/music-assistant/server:${MA_TAG}\`"
+if [ "${MA_TAG}" = "latest" ]; then
+  # 默认跟随上游 latest，构建时的真实 MA 版本只有镜像自己知道，写在下面 patch 行的 version= 里。
+  echo "- 基底：\`ghcr.io/music-assistant/server:latest\`（浮标，本版实际构建到的 MA 版本见下面 \`version=\`）"
+else
+  echo "- 基底：\`ghcr.io/music-assistant/server:${MA_TAG}\`（钉版本）"
+fi
 echo "- 核对版本请读镜像内文件，而不是比 digest："
 echo "  \`docker run --rm --entrypoint cat ghcr.io/${OWNER}/mf-ma:${VERSION} /etc/mf-ma-version.env\`"
 echo

@@ -101,8 +101,9 @@ def _patch_discovery() -> bool:
     依赖锚点（MA 内部实现，升级必查）
       - `music_assistant.controllers.discovery.DiscoveryController`
       - `DiscoveryController._register_mass_service(self)`：无参协程，由
-        `DiscoveryController.setup()` 在启动时 await。
-        核对：`grep -rn "_register_mass_service" music_assistant/controllers/discovery*`
+        `DiscoveryController.setup()` 在启动时 await（2.10.16 实测
+        controller.py:97 与 :286 各调一次）。
+        核对：`grep -rn "_register_mass_service" music_assistant/controllers/discovery/`
 
     不能动（改这里会静默坏掉）
       - 必须保持**普通 async 方法**语义：覆盖成一个 `async def` 并 `return None`。
@@ -791,6 +792,9 @@ def _patch_version_page(ma_version: str, targets: Mapping[str, bool]) -> bool:
 #     - `mass.register_api_command(cmd, handler, required_scope=None)`
 #     - `mass._providers`（dict，**不是** `get_providers()`，见下）
 #     - `mass.discovery.run_provider_discovery(provider)`（DLNA / AirPlay replay）
+#       ⚠️ 同名陷阱：`mass.run_provider_discovery(instance_id)` 是**另一个**方法
+#       （mass.py:1116，收 instance_id 字符串）。本块要的是 controller 层那个
+#       （收 provider 对象，controller.py:141）。拿错会 TypeError 或静默无效。
 #     - `mass.discovery.aiozc.zeroconf`（zeroconf 实例）
 #     - `provider.on_mdns_service_state_change(name, ServiceStateChange, info)`
 #     - `player.protocol_parent_id` / `state.active_group` / `available` / `device`

@@ -18,7 +18,7 @@ MusicFlow 专用的 Music Assistant sidecar 镜像：**官方 MA 镜像原样不
 | 死源归一 | `BuiltinProvider._get_media_info` 对 `/rest/membuf/` 源抛的 `InvalidDataError`（MF 5XX）改抛 `MediaNotFoundError` | MA 2.10.16 的 `load_next_queue_item` / 起播重试只 catch `(MediaNotFoundError, AudioError)`；漏网的 `InvalidDataError` 会冒到 sendspin `_produce_pending_chunks`（只有 try/finally）打死整个 playback 任务 —— 曲末静音到结束。归一后 MA 按官方语义标记 `available=False` 并跳到下一首 |
 | 版本信息页 | 给 MA webserver 挂免登录 `GET /mf/version`，展示 MF-MA 版本/commit/构建时间 + MA 上游版本 + 各补丁状态；加 `?format=json` 返回 JSON | 便于确认线上跑的是哪一版 |
 
-启动日志会打印一行 `[MF_SHIM] version=... targets={...} mf_version=... mf_commit=...`。**任一核心补丁没命中都体现在 `targets` 里**，CI 的 Smoke 会拦。已撤除的项不会再出现在 `targets` 里：`passthrough`（2026-12-10）、`airplay_cold_lead`（2026-12-11）。AirPlay 冷启动提前量回到 MA 官方的 `AIRPLAY_COLD_GROUP_START_LEAD_MS=2500`，**没有** `MF_AIRPLAY_COLD_LEAD_MS` 这个环境变量了 —— 时序口径是「MA 官方是多少就是多少」。目前验证到 MA `2.10.15`。
+启动日志会打印一行 `[MF_SHIM] version=... targets={...} mf_version=... mf_commit=...`。**任一核心补丁没命中都体现在 `targets` 里**，CI 的 Smoke 会拦。已撤除的项不会再出现在 `targets` 里：`passthrough`（2026-12-10）、`airplay_cold_lead`（2026-12-11）。AirPlay 冷启动提前量回到 MA 官方的 `AIRPLAY_COLD_GROUP_START_LEAD_MS=2500`，**没有** `MF_AIRPLAY_COLD_LEAD_MS` 这个环境变量了 —— 时序口径是「MA 官方是多少就是多少」。目前验证到 MA `2.10.16`。
 
 ## 版本信息页
 
@@ -43,7 +43,7 @@ MusicFlow 专用的 Music Assistant sidecar 镜像：**官方 MA 镜像原样不
 ```yaml
 services:
   ma:
-    image: ghcr.io/ray5378/mf-ma:0.3.0   # 本仓发版标签；上游 MA 版本在构建时由 ma_tag 决定
+    image: ghcr.io/ray5378/mf-ma:0.4.0   # 本仓发版标签；上游 MA 版本在构建时由 ma_tag 决定
     restart: unless-stopped
     network_mode: host
     volumes:

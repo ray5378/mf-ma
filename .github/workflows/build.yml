@@ -66,7 +66,8 @@ jobs:
 
       # 构建成功 ≠ shim 在新 MA 版本上真的命中。这里用 --help 让 MA 解析完参数即退出，
       # 只验证 shim 的核心补丁目标；任一补丁没命中就让 CI 红。
-      # passthrough 已随 B 迁移撤除（见 SPEC.md §2），下面额外反向断言它不得回潮。
+      # passthrough 已随 B 迁移撤除（见 SPEC.md §2），airplay_cold_lead 已撤除
+      # （提前量回 MA 官方 2500ms，见 SPEC.md §1.1），下面反向断言二者都不得回潮。
       - name: Smoke test shim targets
         run: |
           set -euo pipefail
@@ -89,6 +90,11 @@ jobs:
           done
           if echo "$OUT" | grep -qF "'passthrough': True"; then
             echo "passthrough 补丁已随 B 迁移撤除，不得回潮"
+            echo "$OUT"
+            exit 1
+          fi
+          if echo "$OUT" | grep -qF "'airplay_cold_lead': True"; then
+            echo "airplay_cold_lead 已撤除（提前量回 MA 官方 2500ms），不得回潮"
             echo "$OUT"
             exit 1
           fi

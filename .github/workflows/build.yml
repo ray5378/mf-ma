@@ -25,8 +25,18 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # 创建 Release 需要 contents: write。job 级 permissions 会整体覆盖 workflow 级，
+    # 所以 packages: write 必须在这里重复声明，否则推镜像会 403。
+    permissions:
+      contents: write
+      packages: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          # 生成 Release 正文要「上一个 tag..本 tag」的提交区间；默认 fetch-depth: 1
+          # 只有单提交、无 tag，gen-changelog.sh 会退化成「全部提交」。
+          # 顺带让 Dockerfile 的 git describe --tags 一次成功，不走 fetch --unshallow 兜底。
+          fetch-depth: 0
 
       - uses: docker/setup-buildx-action@v4
 
@@ -80,6 +90,7 @@ jobs:
             sleep 5
           done
           OUT=$(docker run --rm --platform linux/amd64 "$IMAGE" --help 2>&1 || true)
+          printf '%s\n' "$OUT" > /tmp/shim-help.txt
           echo "$OUT" | grep -m1 '\[MF_SHIM\]' || true
           for name in discovery sendspin universal_set_members membuf_source_not_found; do
             echo "$OUT" | grep -qF "'$name': True" || {
@@ -109,3 +120,66 @@ jobs:
             exit 1
           fi
           echo "shim targets ok"
+
+      # 发版前先验「镜像里烘进去的版本」与 tag 一致。Dockerfile 的版本阶段是从构建
+      # 上下文的 .git 里 describe 出来的，上下文不带 .git 时会把 dev/unknown 写进镜像
+      # （版本提取阶段就有一条 else 分支这么写）。一旦踩到，tag 与镜像内容就对不上，
+      # 后面的 Release 也就名不副实 —— 所以这一步失败必须挡住 Release，而不是只告警。
+      - name: Verify baked version matches tag
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+          OWNER: ${{ github.repository_owner }}
+          EXPECT_MA_TAG: ${{ env.MA_IMAGE_TAG }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${OWNER}/mf-ma:${TAG#v}"
+          PULLED=""
+          for i in $(seq 1 12); do
+            if docker pull --platform linux/amd64 "$IMAGE"; then
+              PULLED=1
+              break
+            fi
+            echo "镜像暂不可拉取，重试 $i/12"
+            sleep 5
+          done
+          if [ -z "${PULLED}" ]; then
+            echo "12 次重试仍拉不到 ${IMAGE}，无法校验版本"
+            exit 1
+          fi
+          VFILE="$(docker run --rm --platform linux/amd64 --entrypoint cat "$IMAGE" /etc/mf-ma-version.env)"
+          printf '%s\n' "$VFILE"
+          echo "$VFILE" | grep -qx "MF_MA_VERSION=${TAG}" || {
+            echo "镜像内 MF_MA_VERSION 与 tag 不一致（期望 ${TAG}）"
+            exit 1
+          }
+          echo "$VFILE" | grep -qx "MF_MA_COMMIT=${GITHUB_SHA}" || {
+            echo "镜像内 MF_MA_COMMIT 与本次 tag 提交 ${GITHUB_SHA} 不一致"
+            exit 1
+          }
+          echo "$VFILE" | grep -qx "MF_MA_MA_TAG=${EXPECT_MA_TAG}" || {
+            echo "镜像内基底 MA tag 与预期 ${EXPECT_MA_TAG} 不一致"
+            exit 1
+          }
+          echo "version.env ok"
+
+      # tag 推送时自动发 Release（0.3.0 及之前是手工 gh release create：易漏，
+      # 正文口径还各写各的）。正文生成放在 scripts/gen-release-body.sh 里，
+      # 好处是能本地干跑核对，不必靠 push 后看 CI 输出。
+      - name: Create GitHub Release (tag only)
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          OWNER: ${{ github.repository_owner }}
+          MA_TAG: ${{ env.MA_IMAGE_TAG }}
+        run: |
+          set -euo pipefail
+          # 幂等：同一 tag 重跑（改 CI 后补跑 / 手动 rerun）不重复创建。
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists, skipping"
+            exit 0
+          fi
+          bash scripts/gen-release-body.sh "$TAG" > /tmp/release-body.md
+          cat /tmp/release-body.md
+          gh release create "$TAG" --title "${TAG#v}" --notes-file /tmp/release-body.md

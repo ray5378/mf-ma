@@ -19,10 +19,59 @@
    用来判定「组长断电」走的是无缝换主还是能力表校验循环（见 `_patch_leader_probe`）；
 7. UniversalPlayer.set_members 转发：MA 的 universal player 聚合了 set_members 能力
    却没实现 ⇒ 组内单台设备直投时整条 play_media 失败；补丁把成员 id 映射到同协议
-   子播放器后转交其 set_members（见 `_patch_universal_set_members`）。
+   子播放器后转交其 set_members（见 `_patch_universal_set_members`）；
+8. membuf 死源归一：MF 的 `/rest/membuf/` 源返 5XX 时 MA 抛 `InvalidDataError`，
+   而队列的跳过分支只 catch `(MediaNotFoundError, AudioError)` ⇒ 异常冒到 sendspin
+   producer 打死整个 playback 任务（表现为曲末静音到结束）。补丁把「仅 MF membuf
+   源不可达」这一类归一为 `MediaNotFoundError`，交给 MA 既有的「标不可播 + 跳过」
+   机制（见 `_patch_membuf_source_not_found`）。
 
 启动方式：官方镜像 ENTRYPOINT 替换为 `python /ma_host.py`，脚本最后 `runpy`
 启动 MA 自身入口。
+
+===========================================================================
+升级 MA 版本时的对账规程（每次抬 MA_IMAGE_TAG 必须逐条走完）
+===========================================================================
+本文件每个补丁都是对 MA 内部实现的**外部覆盖**。MA 重构后补丁可能静默失配 ——
+轻则 `targets` 里出现 False，重则补丁"命中但语义已变"（最危险：不报错，行为回退）。
+
+0. 先读 README 的补丁清单，确认本次要抬到的 MA tag，并在 `ma-ref` 里
+   `git log --oneline <旧tag>..<新tag>` 过一遍改动，重点看下列被 patch 的文件。
+
+1. 跑 smoke：`docker run --rm <img> --help`（等价于 main() 只打印不打补丁之后的
+   `[MF_SHIM] ... targets={...}`）。判据：
+   - 期望**全部为 True**（`leader_probe` 与 `version_page` 也不例外）。
+   - 任一 False ⇒ 该补丁的锚点符号已消失/改名。必须按该补丁 docstring 的
+     「依赖锚点」重新定位后重写，**不允许带着 False 上线**：缺失的补丁不会报错，
+     只会让 MA 悄悄回到原生行为（历史表现为组播中断、组内直投整条失败、
+     曲末静音、设备掉线后 4~6 分钟不回来）。
+
+2. 逐条补丁核对「依赖锚点」小节。核对手段（容器内实跑，别只读源码）：
+   `docker exec mass python -c "import inspect,music_assistant.X as m; \
+        print(inspect.signature(m.Y))"`
+   以及 `grep -rn '<符号>' /app/venv/lib/python3.14/site-packages/music_assistant/`。
+
+3. 逐条补丁读「撤除条件」小节：**上游已经自己修好的补丁要删掉**，不要留「双重
+   保险」——留着会掩盖 MA 的分类/时序，日后排查会误判。删补丁时同步：
+   - README 的补丁清单 → CI smoke 正向断言 → CI smoke 的**反向断言**
+     （确保被撤的补丁不会回潮）→ 本文件 docstring 的职责清单。
+
+4. `membuf_source_not_found` 需要额外功能验证（其余补丁看日志即可）：找一个已判死
+   的 membuf 地址构造 Range 请求，确认抛 `MediaNotFoundError`（被跳过）而不是
+   `InvalidDataError`（打死 playback）。反向断言：非 membuf URL 的 InvalidDataError
+   必须**仍按原样抛出**。
+
+补丁分两类，处置口径不同：
+- **兼容补丁**（discovery / sendspin / group_device_commands /
+  universal_set_members / membuf_source_not_found / wake_api、wake 相关私有属性
+  适配）：改变 MA 行为。每条都必须写清「为什么不能沿用 MA 原生行为」。上游修好后
+  尽快撤除，撤除优先级高于「保持稳定」。
+- **观测补丁**（leader_probe）：只加日志不改行为，可长期保留。但它依赖的内部方法名
+  一旦消失就会**静默失效**（targets 为 False 时不再埋点，日志里看不到 PROBE 行）。
+
+一个易错判据：**补丁命中（True）≠ 补丁还有必要**。例如 MA 若不再在切曲时重解析
+标签，`membuf_source_not_found` 仍会显示 True（方法还在），但实际不再触发 ——
+这时应看日志有无命中，无命中即按撤除条件删。
 """
 
 from __future__ import annotations
@@ -43,6 +92,33 @@ logging.basicConfig(level=os.environ.get("MF_SHIM_LOG_LEVEL", "INFO"))
 
 
 def _patch_discovery() -> bool:
+    """关掉 MA 自己的 `_mass._tcp` mDNS 广告（MusicFlow 是唯一广告方）。
+
+    两个 MA 实例/两套服务同时广告 `_mass._tcp` 时，客户端与 MF 的发现会互相
+    串台（240 实测：MF 的 `musicflow` 服务与 MA 的 `mass` 服务都被 HA 侧扫到，
+    同一台 MA 出现两条入口）。MF 只需要 MA 作为「后端」，不需要它被外界发现。
+
+    依赖锚点（MA 内部实现，升级必查）
+      - `music_assistant.controllers.discovery.DiscoveryController`
+      - `DiscoveryController._register_mass_service(self)`：无参协程，由
+        `DiscoveryController.setup()` 在启动时 await。
+        核对：`grep -rn "_register_mass_service" music_assistant/controllers/discovery*`
+
+    不能动（改这里会静默坏掉）
+      - 必须保持**普通 async 方法**语义：覆盖成一个 `async def` 并 `return None`。
+        直接赋 `lambda: None` 会让 await 报 "object NoneType can't be used in
+        'await' expression"，MA 启动阶段就挂。
+      - 只覆盖 `_register_mass_service` 这一个方法，**不要动 `setup()`**：
+        provider 发现、zeroconf 实例初始化都在 `setup()` 里，动它会把所有设备
+        发现一起关掉。
+
+    撤除条件 / 替代方案
+      - 上游一旦提供官方开关（config option / env，如「不广告自身服务」），
+        改用官方开关并删掉本补丁（不留双重保险）。
+      - 若方法改名：去 `DiscoveryController.setup()` 里找对
+        `ServiceInfo("_mass._tcp...")` / `register_service` 的调用点，改挂那一处；
+        但**优先级仍是找官方开关**，不要在 shim 里长期接管 discovery 内部。
+    """
     try:
         from music_assistant.controllers.discovery import DiscoveryController
     except Exception:  # noqa: BLE001
@@ -58,6 +134,31 @@ def _patch_discovery() -> bool:
 
 
 def _patch_sendspin() -> bool:
+    """关掉 Sendspin 服务的 mDNS 地址播报（保留客户端发现）。
+
+    依赖锚点（MA 内部实现，升级必查）
+      - `aiosendspin.server.SendspinServer.start_server`，MA 2.10.16 实测签名：
+        `(self, port=8927, host="0.0.0.0", advertise_addresses=None,
+          *, discover_clients=True)`
+        核对：`python -c "import inspect;from aiosendspin.server import \
+               SendspinServer;print(inspect.signature(SendspinServer.start_server))"`
+
+    不能动（改这里会静默坏掉）
+      - **只把 `advertise_addresses` 置空**，`port` / `host` 必须原样透传：
+        MA 用它们决定监听端口，写死 8927 会在 MA 改默认端口后与客户端失配。
+      - `discover_clients` 必须保留透传且**保持默认 True**：ESP32 设备是靠
+        server 主动拨号连上来的，关掉发现等于设备永远不在线（现象：MA 里
+        esp32 设备 available=false 且日志零拨号）。
+      - 形参名必须与上游一致（`discover_clients` 是 keyword-only，MA 用关键字
+        传参；改名字会 TypeError，而这里没有兜底 ⇒ MA 启动失败）。
+
+    撤除条件 / 替代方案
+      - aiosendspin 若提供 `advertise=False` 之类开关（而非只能靠空列表），改用开关。
+      - MA 若提供「不广播服务地址」的配置项，改用它并删本补丁。
+      - 上游若给 `start_server` 增删参数：改为 `*args, **kwargs` 全量转发，
+        仅在 kwargs 里覆盖 `advertise_addresses=[]`。**不要**改成按位置传参，
+        上游一旦调换顺序就会静默把端口传错。
+    """
     try:
         from aiosendspin.server import SendspinServer
     except Exception:  # noqa: BLE001
@@ -97,6 +198,42 @@ def _patch_group_device_commands() -> bool:
     这里拦「未认证 + 目标在组内（含协议子播放器）」的 pause/stop：组继续推进，
     掉线/切输入的成员不影响其它在线成员；成员回来自动重新入组。
     认证过的命令（MusicFlow/Web 用户）不受影响。
+
+    依赖锚点（MA 内部实现，升级必查）
+      - `music_assistant.controllers.players.controller.PlayerController.cmd_pause`
+        / `.cmd_stop`：两者都带 `@api_command` 装饰器（写入 `api_cmd` /
+        `api_required_scope` 属性，MA 靠扫描这些属性注册 WS/HTTP api 命令）。
+      - `music_assistant.controllers.webserver.helpers.auth_middleware.get_current_user`：
+        请求上下文里取当前认证用户，无上下文/未认证返回 None。
+      - `PlayerState.active_group` / `.synced_to`（判「在组内」）
+      - `player.protocol_parent_id`（协议子播放器 → 父 Universal Player 的上溯链）
+        核对：`grep -rEn "def cmd_pause|def cmd_stop" music_assistant/controllers/players/controller.py`
+
+    不能动（改这里会静默坏掉）
+      - **`@wraps(original)` 必须保留**。裸函数替换会丢掉 `@api_command` 写下的
+        `api_cmd` / `api_required_scope`，MA 的 `_register_api_commands` 扫描时
+        直接判为「未注册」⇒ 所有 stop/pause 返回 `code=12 Invalid command`。
+        2026-12-08 240 真机事故：MF 清了队列，MA 因 stop 无效把歌播完。
+        下面还有一道 `hasattr(wrapped, "api_cmd")` 的护栏，**不要因为有护栏就
+        去掉 @wraps**（护栏只是防上线，元数据丢了功能就是坏的）。
+      - **必须先判 `get_current_user() is None`**：认证过的命令（MF/Web 用户）
+        是要真的停组的，不能拦。顺序写反 = 用户点暂停无效。
+      - `_in_group()` 必须**沿 `protocol_parent_id` 上溯**：设备侧命令的
+        player_id 常常是协议子播放器（`ap...` / `spb_...` / `uuid:...`），
+        它自己 `active_group` 为空，只有父 Universal Player 上才有组信息。
+        只查一层会漏判 ⇒ 补丁形同虚设。
+      - 拦下后 `return None`：与 MA 原方法成功时的返回值一致，调用方按「已处理」
+        继续，不会二次下发。
+      - `_wrap` 里不能吞掉 `original()` 的异常（除外面那层 try 只包「判定」段，
+        不包转发）：真异常要照常冒出去，否则 MA 侧状态与设备不一致且无日志。
+
+    撤除条件 / 替代方案
+      - 上游一旦按「命令来源」区分（设备侧 pause/stop 不影响组），删本补丁。
+      - 若 `cmd_pause` / `cmd_stop` 被合并/改名（如统一成 `cmd_playback_state`）：
+        把 `_wrap` 挂到新入口，并同样校验 `api_cmd` 元数据；判定逻辑
+        （未认证 + 在组内）可直接复用。
+      - 若 MA 把「组内成员」语义改成显式 API（如 `is_grouped(player)`），
+        用官方 API 替换 `_in_group()` 的手写上溯。
     """
     try:
         from music_assistant.controllers.players.controller import PlayerController
@@ -263,7 +400,37 @@ def _probe_wrap_async(original: Any, label: str) -> Any:
 
 
 def _patch_leader_probe() -> bool:
-    """埋点：换主两个入口 + 移除受理 + 桥起流放弃。**只加日志，不改行为。**"""
+    """埋点：换主两个入口 + 移除受理 + 桥起流放弃。**只加日志，不改行为。**
+
+    依赖锚点（MA 内部实现，升级必查）
+      - `music_assistant.providers.sync_group.player.SyncGroupPlayer`：
+        `_dynamic_leader_switch`、`_dissolve_and_reform`、
+        `set_members(player_ids_to_add, player_ids_to_remove)`（探针读 args[2]）
+      - `music_assistant.providers.airplay.sendspin_bridge.SendspinAirPlayBridge`
+        `._abandon_streaming(self)`（B 路径落点）
+      - `music_assistant.controllers.players.controller.PlayerController.cmd_ungroup`
+        （A 路径发起者）
+        核对：`grep -rEn "_dynamic_leader_switch|_dissolve_and_reform" \
+               music_assistant/providers/sync_group/`
+
+    不能动（改这里会静默坏掉）
+      - **只加日志，绝不改返回值/参数/调用次数**。这是本文件里唯一允许长期保留的
+        观测补丁；一旦开始改行为，组长断电的判定证据就不可信了。
+      - `_probe_caller()` 记录的是**栈帧文件名:行号:函数名**。升级后行号必然漂
+        （MA 自己也在改），判读时**按函数名识别**，不要按行号比对历史记录。
+      - `_PROBE_FAILS` 的连续失败计数按 player_id 累加、进程内不重置：进程重启后
+        从 1 重新计，跨「重启前后」比较累计秒数无意义。
+      - `set_members` 探针从 `args[2]` 取 to_remove，是**位置参数**假设
+        （`(self, to_add, to_remove)`）。上游若改成 keyword-only，这里会取到 None
+        而静默不打印 —— 排查时若发现「有摘成员但没 PROBE 行」，先查这个签名。
+
+    撤除条件 / 替代方案
+      - 组长断电「走 A 还是走 B」已定性后即可删（当前结论：cliairplay 进程在跑 →
+        A 无缝换主；进程本就在重连 → B 无换主入口）。
+      - 上游修掉 B 路径（起流失败也走换主/解散）后删。
+      - 若方法改名：targets 里 leader_probe 会变 False（patched == 0）。此时按上面
+        「依赖锚点」重新定位；确认 A/B 两条路径已不存在时可直接弃用本补丁。
+    """
     try:
         sync_group = importlib.import_module("music_assistant.providers.sync_group.player")
         bridge_mod = importlib.import_module(
@@ -509,6 +676,31 @@ def _patch_version_page(ma_version: str, targets: Mapping[str, bool]) -> bool:
     MA 的 static routes（`/setup`、`/auth/login` 等）不经 auth middleware，直接
     `router.add_route`；这里在 `Webserver.setup` 装静态路由时把我们的 handler 追加
     进去，于是页面天然免登录、且注册在 catch-all 之前不会被吞。
+
+    依赖锚点（MA 内部实现，升级必查）
+      - `music_assistant.helpers.webserver.Webserver.setup`：第三个位置参数
+        （或 `static_routes` 关键字）是 `list[tuple[str, str, handler]]`，
+        元素形如 `("GET", "/setup", handler)`。
+        核对：`grep -rn "static_routes" music_assistant/helpers/webserver.py`
+
+    不能动（改这里会静默坏掉）
+      - `static_routes.append(("GET", "/mf/version", handle_version))` 的
+        **三元组顺序不能变**（method, path, handler）。顺序错会被 aiohttp 当
+        非法路由，且注册是延迟的（在 setup 里），失败表现是「页面 404」而不是报错。
+      - 必须**容忍 `static_routes` 取不到**（`if static_routes is not None` +
+        `try/except`）：MA 调 `setup()` 的方式若变成没有 static routes，这里要
+        安静跳过，绝不能抛 —— 抛了会连带 MA 的 webserver 起不来，整个 MA 不可用。
+      - 位置兜底 `len(args) >= 3` 是为了「kwargs 与位置参数两种调用形状」都能命中；
+        上游若把 `static_routes` 挪到别的位置，只能靠 kwargs 命中 —— 因此这里
+        **不要**删掉 kwargs 分支。
+      - `/mf/version` 路径本身是 MF 契约（客户端/CI 读它取版本与 targets），
+        改路径等于改对外接口。
+
+    撤除条件 / 替代方案
+      - MA 若提供官方的自定义路由/插件注册点，改用它（更正统，且不依赖 setup 形状）。
+      - 只是「版本页失踪」而不影响播放，属低危；若 `static_routes` 结构变了，
+        宁可暂时让 targets 里 version_page 为 False 并尽快跟进，也不要为此改动
+        MA 的 webserver 内部。
     """
     try:
         from music_assistant.helpers.webserver import Webserver
@@ -592,6 +784,57 @@ def _patch_version_page(ma_version: str, targets: Mapping[str, bool]) -> bool:
 #             —— 注意 `async_find_mdns_service` 只查缓存不发查询，不能用），
 #             再用 TCP 探活确认设备真的起来了，然后喂给 provider 的
 #             `on_mdns_service_state_change(Added, info)` 刷新地址。
+#
+# 依赖锚点（MA / aiosendspin 内部实现，升级必查）
+#   MA 侧：
+#     - `MusicAssistant.__init__`（`command_handlers` 在这一层建好，mass.py）
+#     - `mass.register_api_command(cmd, handler, required_scope=None)`
+#     - `mass._providers`（dict，**不是** `get_providers()`，见下）
+#     - `mass.discovery.run_provider_discovery(provider)`（DLNA / AirPlay replay）
+#     - `mass.discovery.aiozc.zeroconf`（zeroconf 实例）
+#     - `provider.on_mdns_service_state_change(name, ServiceStateChange, info)`
+#     - `player.protocol_parent_id` / `state.active_group` / `available` / `device`
+#     核对：`grep -rEn "def run_provider_discovery|def on_mdns_service_state_change|def register_api_command" \
+#             /app/venv/lib/python3.14/site-packages/music_assistant/`
+#   aiosendspin 侧（**全是私有属性，最容易随版本失配**）：
+#     - `SendspinServer.connect_to_client(url, connection_reason=..., retry_initial_connection=True)`
+#     - `server.get_client_url(id)` / `get_client_id_for_url(url)` / `get_client(cid)`
+#     - `server._connection_options`（dict[url -> options]）、`server._connection_tasks`
+#     核对：`python -c "import inspect;from aiosendspin.server import SendspinServer; \
+#             print([n for n in dir(SendspinServer) if 'connection' in n or 'client_url' in n])"`
+#
+# 不能动（改这里会静默坏掉）
+#   1. `_wake_find_provider` 必须遍历 `mass._providers`。用 `mass.get_providers()`
+#      会经 `get_current_user()`（mass.py:524）——唤醒 tick 跑在后台任务里、没有
+#      请求上下文 ⇒ 直接取不到 / 抛异常，且**只在 tick 时暴露**（起播看不出问题）。
+#   2. `_wake_loop` 的节拍必须以**计划时刻**推进（`next_at`），不能写成
+#      「tick 完再 sleep(5)」。DLNA 一轮 SSDP 约 4s，后者实际周期会漂成 9~10s
+#      （240 抓包：23:23:25.192 → 23:23:34.195）。改回朴素 sleep 等于悄悄降频。
+#   3. AirPlay 刷新必须用 `AsyncServiceInfo.async_request(...)` 发**真实查询**。
+#      `async_find_mdns_service` 只查本地缓存、不发查询 —— 设备换 IP 后永远拿到
+#      旧地址，且没有任何报错（表现为「唤醒永远不成功但不报错」）。
+#   4. AirPlay 必须**先 TCP 探活再喂 Added**：mDNS 缓存 TTL 有 4500s，只信记录
+#      会把「已断电但记录还在」的设备当成在线，反复刷新一个死地址。
+#   5. sendspin 到点收回必须同时做两件事：从 `_connection_options` 里 `pop(url)`
+#      **且** cancel `_connection_tasks[url]`。`retry_initial_connection` 在
+#      aiosendspin 里是「只升不降」（`_set_connection_options` 用 `or` 合并），
+#      只 cancel 不清选项 ⇒ 下次该 URL 重连自动带重试，窗口语义被永久改变。
+#   6. sendspin 的「成功」判据是 `client.is_connected`，不是「拨号任务存在」：
+#      拨号任务在重连期间一直存在，用它判成功会让窗口永不关闭。
+#   7. DLNA 必须走 `run_provider_discovery`（经 `_device_discovered` → `setup()`）。
+#      直接 `force_poll + poll()` 只能把 device 连上，`available` 仍是 false。
+#
+# 撤除条件 / 替代方案
+#   - 上游修掉三协议的「掉线后不自动回来」后，整块（`_patch_wake_api` + wake_*
+#     + MF 侧调用点）一起删；删时同步删 MF 侧的 wake 调用与 README 说明。
+#   - 若 MA 提供官方「唤醒/立即发现」API（例如 provider 上的 `wake()` 或
+#     `force_discovery`），改用官方 API，本块只保留 `_wake_loop` 的调度。
+#   - aiosendspin 私有属性（`_connection_options` / `_connection_tasks`）改名时：
+#     窗口过期后的「收回」会失效（表现：过期后仍在后台重连，多耗流量但不影响
+#     播放正确性）。此时降级为「只 cancel 能找到的 task」，并在日志里显式告警，
+#     不要为了收回去改 aiosendspin 内部结构。
+#   - `register_api_command` 签名若变化（变成装饰器或改名）：只改 `_patch_wake_api`
+#     的注册写法，`mf_wake` 本体与调度逻辑与本项无关。
 # ---------------------------------------------------------------------------
 
 WAKE_COMMAND = "musicflow/wake"
@@ -918,6 +1161,41 @@ def _patch_universal_set_members() -> bool:
 
     失败/无法映射时只记日志、**不抛异常**：让 outer 的 play_media 继续（宁可留在组内
     响，也不要把整条起播打断 —— MA 里 5s 的 wait_for_player_update 超时会连带失败）。
+
+    依赖锚点（MA 内部实现，升级必查）
+      - `music_assistant.models.player.PlayerFeature.SET_MEMBERS`（枚举成员名）
+      - `music_assistant.providers.universal_player.player.UniversalPlayer.set_members`
+        （原本继承 `Player.set_members` → NotImplementedError，这是缺口本身）
+      - `UniversalPlayer._get_active_output_protocol_player()`（当前承载音频的协议播放器）
+      - `UniversalPlayer._backing_protocol_player_ids()` / `_protocol_player_ids`
+      - `player.state.active_group` / `.synced_to`、`player.protocol_parent_id`
+      - `player.active_output_protocol`（Universal 包装层上的当前输出协议 id）
+      - `player.provider.domain`（判「同协议域」）
+        核对：`python -c "from music_assistant.providers.universal_player.player import \
+               UniversalPlayer as U; print([n for n in dir(U) if 'protocol' in n])"`
+
+    不能动（改这里会静默坏掉）
+      - **成员 id 必须映射到与 delegate 同协议域**，不能原样下传：协议 provider 内部
+        是 `cast(SendspinPlayer)` / `cast(AirPlayPlayer)` 取的，拿到 universal 层的
+        `up...` id 会 cast 失败（或静默对错误对象操作）。`_map_member` 是必需的，不是优化。
+      - `_map_member` 里 `member.player_id == delegate.player_id` 要返回 None：
+        把 delegate 自己加进自己的组会立刻下标越界/自引用。
+      - **任何异常都要吞掉**（`except Exception` + finally 复位）：外层
+        `wait_for_player_update` 5s 超时会把整条起播判失败。宁可「组没摘成但声音照响」。
+      - `_mf_set_members_busy` 防重入**必须在**：delegate 的 set_members 有可能
+        反向回到本对象（组结构复杂时），没有这个标志会死循环直到栈溢出。
+      - 兜底 delegate 选择（无活动输出协议时遍历 `_backing_protocol_player_ids()`）
+        要保留：刚重建/未起播时 `_get_active_output_protocol_player()` 返回 None，
+        直接放弃会丢掉组的重建能力。
+
+    撤除条件 / 替代方案
+      - 上游 `ProtocolBackedPlayer` 开始转发 `set_members`，或 MA 不再让 universal
+        player 充当 sync_group 组长 —— 那时删本补丁。
+      - 若 `_protocol_player_ids` / `_backing_protocol_player_ids` 改名：改用
+        `mass.players.all_players(return_protocol_players=True)` 按
+        `protocol_parent_id` 反查同域子播放器（公开 API，更稳，优先选这条替代）。
+      - 若 `_get_active_output_protocol_player()` 改名：用 `player.active_output_protocol`
+        （字段）→ `mass.players.get_player(id)` 自行解析。
     """
     try:
         from music_assistant.models.player import PlayerFeature
@@ -1051,8 +1329,46 @@ def _patch_membuf_source_not_found() -> bool:
     上游对照：MA `af5c0614`（2026-11-24，PR #8082「Play Sendspin queues
     track by track」）之后把 producer 拆成 `_produce_item_chunks` 并加了
     `except MusicAssistantError` 的跳过；2.10.16 早于该改写，producer 没有
-    这层兜底。本补丁在旧结构上是承重的；升到含该 PR 的 MA 后仍是幂等的
-    安全网（同一首歌不会再冒到 provider 层打死任务）。
+    这层兜底。本补丁在旧结构上是承重的（去掉就复发曲末静音）。
+
+    依赖锚点（MA 内部实现，升级必查）
+      - `music_assistant.providers.builtin.BuiltinProvider._get_media_info`
+        （`parse_item` → `_get_media_info` → `async_parse_tags(url)` 这条链上）
+      - `music_assistant_models.errors.InvalidDataError` / `MediaNotFoundError`
+        （后者是 MA 队列「不可播 + 跳过」的语义载体）
+      - MA 的两条跳过分支，本补丁依赖它们的行为约定：
+        `PlayerQueuesController.load_next_queue_item`（flow 流曲末预取）
+        与起播重试循环 `_play_index`
+      - MF 的出流地址形态：**必须含 `/rest/membuf/`**（见下，这是唯一判据）
+        核对：`grep -rEn "async def _get_media_info|_get_media_info" \
+               /app/venv/lib/python3.14/site-packages/music_assistant/providers/builtin/`
+
+    不能动（改这里会静默坏掉）
+      - **判据只能是 `"/rest/membuf/" in url`**。不能放宽成「所有 InvalidDataError」：
+        真正的数据非法（坏文件、非法标签）必须保持 MA 原分类，否则会被误标不可播、
+        整首歌被跳过，且日志里看不出是被谁改的。
+      - 不能收窄成「只看 5XX」：`_get_media_info` 抛 `InvalidDataError` 时并不带
+        HTTP 状态码（异常消息是 `Unable to retrieve info ... (5XX)` 文本），
+        解析文本判断状态码是脆的（上游改文案即失效）。
+      - 必须 `raise ... from err` 保留因果链：`from err` 丢了以后 traceback 里
+        看不到原始 `InvalidDataError`，排查时会误认为 MA 真的返回 404。
+      - 必须幂等（`_mf_membuf_patched` 标记）：shim 若被重复执行，二次包装会让
+        异常类型被转换两层，`from err` 链变长但行为不变 —— 标记是防脏不是防错。
+      - 不能改 MA 队列那两条 `except` 元组（那是 MA 自己的代码，改了等于 fork）：
+        本补丁的原则是**把异常改成 MA 已认识的类型**，而不是让 MA 认识新类型。
+
+    撤除条件 / 替代方案
+      - **升到含 `af5c0614` 的正式版（2.11.x 起）后，本补丁应删除**，不留双重保险：
+        新版 producer 已 `except MusicAssistantError` 跳过，本补丁只会让
+        「MF 源不可达」在跨域语义上被伪装成 404（虽然行为一致，但掩盖真实分类）。
+        删除时同步：README 补丁清单 → CI smoke 正向断言 → smoke 反向断言。
+      - 若只想先观察不删：设 `targets` 仍为 True，但需确认日志里
+        `MF membuf 源不可达` 的命中次数；**长期 0 命中 = 该补丁已无实际作用**，
+        按上一条删掉。
+      - 若 `_get_media_info` 改名或 `parse_item` 不再重解析标签：本补丁 targets
+        仍可能是 True（方法还在）但永不触发。此时改挂到新的解析入口，或直接删。
+      - 若未来 MA 把「item 不可达」统一成新异常（如 `MediaUnavailableError`）：
+        归一到那个类型，而不是继续用 `MediaNotFoundError`。
     """
     try:
         from music_assistant.providers.builtin import BuiltinProvider
@@ -1085,6 +1401,32 @@ def _patch_wake_api() -> bool:
 
     `MusicAssistant.__init__` 里已经建好 `command_handlers`（mass.py:236），
     所以在这里注册是安全的；比在 `Webserver.setup` 里挂更早，且能拿到 mass。
+
+    依赖锚点（MA 内部实现，升级必查）
+      - `music_assistant.mass.MusicAssistant.__init__`
+        （`command_handlers` 必须在这一层已建立；注册晚于 original 才能用）
+      - `mass.register_api_command(cmd, handler, required_scope=None)`
+        核对：`grep -rn "def register_api_command" /app/venv/lib/python3.14/site-packages/music_assistant/mass.py`
+      - `_WAKE_MASS` 全局持有 mass 实例（tick 在后台任务里，拿不到请求上下文）
+
+    不能动（改这里会静默坏掉）
+      - 必须在 `original(self, ...)` **之后**注册：构造还没跑完时
+        `command_handlers` 不存在，注册会抛 AttributeError（外面 try 会吞成一条
+        error 日志，表现是「MA 起来了但唤醒命令不存在」，极难发现）。
+      - `required_scope=None` 不能改：MF 用 service token 调这个命令，走的是
+        服务端到服务端；加 scope 会让 MF 侧 401。**但也别把 None 理解成「对外
+        开放」**——该命令只在 MA 的 WS/内部 API 上，外部仍需 token 才能连。
+      - `_WAKE_MASS` 只在 `__init__` 里赋值一次；重启后由下一次 `__init__` 覆盖。
+        不要改成在别处（如 webserver setup）赋值，那会让 tick 拿到 None。
+      - 注册失败只记 error 不抛：唤醒是**增强**能力，缺了 MA 仍应正常起播。
+
+    撤除条件 / 替代方案
+      - 随上面的唤醒整块一起撤（上游修掉三协议重连缺陷后）。
+      - `register_api_command` 若改成装饰器形式：把 `mf_wake` 改成
+        `@mass.api_command("musicflow/wake", required_scope=None)` 之类，并把
+        注册从 `__init__` 包装里移到模块导入期（此时就不需要包 `__init__` 了，
+        但要注意模块导入早于 mass 建立，需保留 `_WAKE_MASS` 的延迟绑定）。
+      - 若 MA 提供「provider 自定义命令」扩展点，改用 provider 侧注册。
     """
     try:
         from music_assistant.mass import MusicAssistant
@@ -1111,6 +1453,18 @@ def _patch_wake_api() -> bool:
 
 
 def main() -> None:
+    """按固定顺序安装补丁，打印 targets 汇总，然后把控制权交回 MA 自身入口。
+
+    **这里的 `results` 字典就是「能力清单」**：新增补丁必须同时进这里
+    （否则 `targets` 里看不到、CI smoke 与 `/mf/version` 页都不会反映），
+    而撤除补丁必须**同步删掉这一行**（留空壳会让页面显示一个永远为 False 的项）。
+    字典顺序 = 安装顺序，`version_page` 特意放最后：它要把前面的 results 渲染出来。
+
+    安装顺序本身有意义，不要随意重排：
+      - `wake_api` 必须在 `version_page` 之前（后者要 targets 快照）；
+      - `leader_probe` 放最后：它是唯一「失败也不影响可用性」的观测补丁，
+        放在兼容补丁之后便于日志判读（同一次启动里前面的都是硬依赖）。
+    """
     version = _probe_version()
     results = {
         "discovery": _patch_discovery(),

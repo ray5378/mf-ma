@@ -20,7 +20,8 @@ shim 是「让 MA 能正确接管 MF 的三协议播放」的**兼容补丁集�
 
 | 类型 | 说明 | 现有实例 |
 | --- | --- | --- |
-| 协议兼容 | 修正 MA 对 MF 源的 MIME / DIDL / 格式协商 | `_patch_didl`、`_patch_sendspin_codec` |
+| 协议兼容 | 修正 MA 对 MF 源的 MIME / DIDL / 格式协商 | **无**（`_patch_didl` / `_patch_sendspin_codec` 已于 2026-12-11 撤除：MIME 由 MA 从流 URL 扩展名推导，Sendspin 客户端把 flac 排首位、官方即选 FLAC —— 两者都不再需要偏离官方） |
+| 队列语义 | MF 源不可达时把 MA 的异常归一成它自己的「不可播」语义 | `_patch_membuf_source_not_found`（`/rest/membuf/` 源的 `InvalidDataError` → `MediaNotFoundError`，使队列的 skip 分支生效，而不是打死 sendspin playback 任务） |
 | 发现边界 | 避免 MA 与 MF 抢发现入口 | `_patch_discovery`、`_patch_sendspin`（广告抑制） |
 | 设备命令语义 | 组成员误发命令的过滤 | `_patch_group_device_commands` |
 | 设备命令语义 | MA 自身缺口：Universal Player 声明了 `set_members` 但未实现，组内单台设备直投时整条 `play_media` 失败 —— 把成员 id 映射到同协议子播放器后转交其 `set_members` | `_patch_universal_set_members` |

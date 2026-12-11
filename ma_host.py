@@ -5,8 +5,12 @@
    的 PlayerMedia 原样返回 URI、跳过 MA 的 `/flow/...` / `/single/...`。但 `/flow/`
    正是 MA 应用 output plan（解码 → DSP → 编码）的地方，跳过它等于把音色等处理
    废掉。现在 MF 只交原始字节，MA 走自己的标准播放通路。
-2. DIDL MIME：修正 DLNA `protocolInfo`，保留 MusicFlow 的 `audio/flac` /
-   `audio/mpeg` 与 0170 flags；
+2. DIDL / 格式协商：**已撤除（2026-12-11）**。原先覆盖 DLNA `protocolInfo`
+   的 MIME 并把 `DLNA.ORG_FLAGS=0150` 改成 `0170`，同时强制 Sendspin 输出 FLAC。
+   实测两者都不再必要：MA 的 DIDL MIME 由 `resolve_stream_url` 生成的
+   `/flow/.../<player>.<codec>` 扩展名推导，本身即正确；Sendspin 客户端把 flac
+   排在 supported_formats 首位，官方 `_ensure_preferred_format` 取
+   `filter_encodable_formats(...)[0]` 已选 FLAC。现全部回到 MA 官方行为；
 3. 广告抑制：关闭 MA `_mass._tcp`、DACP/Sendspin 服务广告；MusicFlow 是唯一广告方；
 4. 唤醒窗口：注册 `musicflow/wake`，MF 通知后按协议重拨/立即发现一次，5s 节拍、
    上线即停、最长 180s；
@@ -28,107 +32,14 @@ import importlib
 import importlib.metadata as importlib_metadata
 import logging
 import os
-import re
 import runpy
 import sys
 import time
 from functools import wraps
 from typing import Any, Mapping
-from urllib.parse import parse_qs, urlsplit
-
-PASSTHROUGH_KEY = "musicflow_passthrough"
-DLNA_MIME_KEY = "musicflow_dlna_mime"
 
 log = logging.getLogger("musicflow.ma_shim")
 logging.basicConfig(level=os.environ.get("MF_SHIM_LOG_LEVEL", "INFO"))
-
-
-def _media_custom(media: Any) -> Mapping[str, Any]:
-    data = getattr(media, "custom_data", None) or {}
-    return data if isinstance(data, Mapping) else {}
-
-
-def _media_uri(media: Any) -> str:
-    return str(getattr(media, "uri", "") or "")
-
-
-def _is_musicflow_url(uri: str) -> bool:
-    if not uri:
-        return False
-    parts = urlsplit(uri)
-    if PASSTHROUGH_KEY in parse_qs(parts.query):
-        return True
-    lowered = parts.path.lower()
-    # `/rest/membuf/`：B 方案（2026-12-10）后三条协议的统一出流地址（原始字节）。
-    # 它仍是 MF 的流，DIDL MIME / flags 修正照样要套上。
-    return any(
-        marker in lowered
-        for marker in (
-            "/rest/membuf/",
-            "/rest/airplay/stream/",
-            "/rest/dlna/stream/",
-            "/rest/sendspin/",
-        )
-    )
-
-
-def _is_musicflow_media(media: Any) -> bool:
-    """direct PlayerMedia 走 custom_data；MA 队列路径只有 URI，从 path/query 识别。"""
-    if _media_custom(media).get(PASSTHROUGH_KEY):
-        return True
-    return _is_musicflow_url(_media_uri(media))
-
-
-def _dlna_mime(media: Any, url: str | None = None) -> str:
-    mime = _media_custom(media).get(DLNA_MIME_KEY)
-    if mime:
-        return str(mime)
-    for candidate in (_media_uri(media), url or ""):
-        if not candidate:
-            continue
-        values = parse_qs(urlsplit(candidate).query).get("musicflow_dlna_mime")
-        if values:
-            return values[0]
-    return ""
-
-
-def _patch_didl() -> bool:
-    try:
-        upnp = importlib.import_module("music_assistant.helpers.upnp")
-    except Exception:  # noqa: BLE001
-        log.error("shim: 未找到 music_assistant.helpers.upnp")
-        return False
-    original = getattr(upnp, "create_didl_metadata", None)
-    if original is None:
-        log.error("shim: 未找到 create_didl_metadata")
-        return False
-
-    def create_didl_metadata(media: Any, url: str | None = None) -> str:
-        didl = original(media, url)
-        if _is_musicflow_media(media) or _is_musicflow_url(url or ""):
-            mime = _dlna_mime(media, url)
-            if mime:
-                didl = re.sub(
-                    r"(http-get:\*:).*?(:DLNA\.ORG_OP=|\")",
-                    lambda m: f"{m.group(1)}{mime}{m.group(2)}",
-                    didl,
-                    count=1,
-                )
-            didl = re.sub("DLNA.ORG_FLAGS=0150", "DLNA.ORG_FLAGS=0170", didl, count=1)
-        return didl
-
-    for module_name in (
-        "music_assistant.helpers.upnp",
-        "music_assistant.providers.dlna.player",
-    ):
-        try:
-            module = importlib.import_module(module_name)
-        except Exception:  # noqa: BLE001
-            continue
-        if getattr(module, "create_didl_metadata", None) is not None:
-            module.create_didl_metadata = create_didl_metadata
-    log.info("shim: DIDL MIME 已安装")
-    return True
 
 
 def _patch_discovery() -> bool:
@@ -172,64 +83,6 @@ def _patch_sendspin() -> bool:
 
     SendspinServer.start_server = start_server
     log.info("shim: Sendspin 服务广告已关闭（保留客户端发现）")
-    return True
-
-
-def _patch_sendspin_codec() -> bool:
-    """强制 Sendspin 输出 FLAC，而不是 MA 默认的 32-bit float PCM。
-
-    240 实测：ESP32 sendspin 客户端声明支持 flac/opus/pcm，但 MA 默认协商成
-    PCM_F32LE/48k，3.1Mbps 的裸 PCM 让设备端 TCP 背压（`Slow send_bytes` 半秒级），
-    数秒后 WebSocket 1006 断开，听感是「偶尔响一声」。旧栈一直用 FLAC（约 1Mbps）。
-    """
-    try:
-        from aiosendspin.server.roles.player import v1 as player_v1
-    except Exception as exc:  # noqa: BLE001
-        log.info("shim: 未找到 sendspin player role，跳过编解码器补丁: %s", exc)
-        return False
-    original = player_v1.PlayerV1Role._ensure_preferred_format
-    if getattr(original, "_mf_flac_patched", False):
-        return True
-
-    def _ensure_preferred_format(self: Any) -> None:
-        original(self)
-        try:
-            support = getattr(getattr(self._client, "info", None), "player_support", None)
-            if support is None:
-                return
-            compatible = player_v1.filter_encodable_formats(support.supported_formats)
-            log.info(
-                "shim: sendspin 客户端格式=%s",
-                [
-                    (getattr(fmt.codec, "value", fmt.codec), fmt.sample_rate, fmt.bit_depth, fmt.channels)
-                    for fmt in compatible
-                ],
-            )
-            flac = next(
-                (fmt for fmt in compatible if fmt.codec == player_v1.AudioCodec.FLAC), None
-            )
-            if flac is None or self._preferred_codec == player_v1.AudioCodec.FLAC:
-                return
-            previous = getattr(self._preferred_codec, "value", self._preferred_codec)
-            self._preferred_format = player_v1.AudioFormat(
-                sample_rate=flac.sample_rate,
-                bit_depth=flac.bit_depth,
-                channels=flac.channels,
-            )
-            self._preferred_codec = player_v1.AudioCodec.FLAC
-            log.info(
-                "shim: sendspin 固定 FLAC %sHz/%sbit/%sch（原协商 %s）",
-                flac.sample_rate,
-                flac.bit_depth,
-                flac.channels,
-                previous,
-            )
-        except Exception as exc:  # noqa: BLE001
-            log.warning("shim: 固定 sendspin FLAC 失败: %s", exc)
-
-    _ensure_preferred_format._mf_flac_patched = True  # type: ignore[attr-defined]
-    player_v1.PlayerV1Role._ensure_preferred_format = _ensure_preferred_format
-    log.info("shim: Sendspin 输出编解码器强制 FLAC 已安装")
     return True
 
 
@@ -1174,6 +1027,59 @@ def _patch_universal_set_members() -> bool:
     return True
 
 
+def _patch_membuf_source_not_found() -> bool:
+    """MF membuf 源不可达时归一成 MediaNotFoundError（MA 的「不可播」语义）。
+
+    MA 2.10.16 实测（2026-12-12）：`builtin.parse_item` 每切一次曲都会对
+    queue item 的 URI 跑 `async_parse_tags` 重新解析标签，而 MF 的 URI 是
+    `/rest/membuf/<stable token>`。死源上 MF 返 5XX，这条路径抛
+    `InvalidDataError`；MA 队列的两条跳过分支却只 catch
+    `(MediaNotFoundError, AudioError)`：
+
+      - `PlayerQueuesController.load_next_queue_item`（flow 流曲末预取，实测崩点）
+      - 起播路径 `_play_index` 的重试循环
+
+    InvalidDataError 漏网后一路冒到 sendspin 的 `_produce_pending_chunks`
+    （该函数只有 try/finally），整个 playback 任务被打死，当前曲尾部不再
+    推送 —— 表现为曲末静音到结束、下一首才恢复。
+
+    MA 官方语义里 `MediaNotFoundError` 正是「item unreachable」：队列会标记
+    `available = False` 并跳到下一首（controller.py 的两条 skip 分支）。因此
+    这里只把「MF membuf 源不可达」这一类归一，其它 InvalidDataError（真正的
+    数据非法）原样抛出，不改 MA 的既有分类。
+
+    上游对照：MA `af5c0614`（2026-11-24，PR #8082「Play Sendspin queues
+    track by track」）之后把 producer 拆成 `_produce_item_chunks` 并加了
+    `except MusicAssistantError` 的跳过；2.10.16 早于该改写，producer 没有
+    这层兜底。本补丁在旧结构上是承重的；升到含该 PR 的 MA 后仍是幂等的
+    安全网（同一首歌不会再冒到 provider 层打死任务）。
+    """
+    try:
+        from music_assistant.providers.builtin import BuiltinProvider
+        from music_assistant_models.errors import InvalidDataError, MediaNotFoundError
+    except Exception as exc:  # noqa: BLE001
+        log.error("shim: 未找到 builtin provider / errors: %s", exc)
+        return False
+
+    original = BuiltinProvider._get_media_info
+    if getattr(original, "_mf_membuf_patched", False):
+        return True
+
+    async def _get_media_info(self: Any, url: str, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return await original(self, url, *args, **kwargs)
+        except InvalidDataError as err:
+            # 只归一 MF 的原始字节出流地址，别的 URL 保持 MA 原有语义。
+            if "/rest/membuf/" not in str(url):
+                raise
+            raise MediaNotFoundError(f"MusicFlow source unavailable: {url}") from err
+
+    _get_media_info._mf_membuf_patched = True  # type: ignore[attr-defined]
+    BuiltinProvider._get_media_info = _get_media_info
+    log.info("shim: MF membuf 源不可达已归一为 MediaNotFoundError（不再打死 playback）")
+    return True
+
+
 def _patch_wake_api() -> bool:
     """注册 `musicflow/wake`。用 MA 官方扩展点，不包装任何业务逻辑。
 
@@ -1207,12 +1113,13 @@ def _patch_wake_api() -> bool:
 def main() -> None:
     version = _probe_version()
     results = {
-        "didl": _patch_didl(),
         "discovery": _patch_discovery(),
         "sendspin": _patch_sendspin(),
-        "sendspin_flac": _patch_sendspin_codec(),
         "group_device_commands": _patch_group_device_commands(),
         "universal_set_members": _patch_universal_set_members(),
+        # MA 队列只 catch (MediaNotFoundError, AudioError)；MF 死源抛的
+        # InvalidDataError 会把 sendspin playback 任务打死（曲末静音）。
+        "membuf_source_not_found": _patch_membuf_source_not_found(),
         "wake_api": _patch_wake_api(),
         # 只观测不改行为；命中与否不影响 fail-fast（见下）。
         "leader_probe": _patch_leader_probe(),

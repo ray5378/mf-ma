@@ -81,7 +81,7 @@ jobs:
           done
           OUT=$(docker run --rm --platform linux/amd64 "$IMAGE" --help 2>&1 || true)
           echo "$OUT" | grep -m1 '\[MF_SHIM\]' || true
-          for name in didl discovery sendspin sendspin_flac universal_set_members; do
+          for name in discovery sendspin universal_set_members membuf_source_not_found; do
             echo "$OUT" | grep -qF "'$name': True" || {
               echo "shim 补丁未命中: $name"
               echo "$OUT"
@@ -95,6 +95,16 @@ jobs:
           fi
           if echo "$OUT" | grep -qF "'airplay_cold_lead': True"; then
             echo "airplay_cold_lead 已撤除（提前量回 MA 官方 2500ms），不得回潮"
+            echo "$OUT"
+            exit 1
+          fi
+          if echo "$OUT" | grep -qF "'didl': True"; then
+            echo "didl 已撤除（MIME 由 MA 从流 URL 扩展名推导），不得回潮"
+            echo "$OUT"
+            exit 1
+          fi
+          if echo "$OUT" | grep -qF "'sendspin_flac': True"; then
+            echo "sendspin_flac 已撤除（客户端首选 flac，官方即选 FLAC），不得回潮"
             echo "$OUT"
             exit 1
           fi

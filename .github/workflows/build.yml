@@ -77,7 +77,8 @@ jobs:
       # 构建成功 ≠ shim 在新 MA 版本上真的命中。这里用 --help 让 MA 解析完参数即退出，
       # 只验证 shim 的核心补丁目标；任一补丁没命中就让 CI 红。
       # passthrough 已随 B 迁移撤除（见 SPEC.md §2），airplay_cold_lead 已撤除
-      # （提前量回 MA 官方 2500ms，见 SPEC.md §1.1），下面反向断言二者都不得回潮。
+      # （提前量回 MA 官方 2500ms，见 SPEC.md §1.1）；discovery / sendspin 两条服务
+      # 广告补丁已撤除（补丁只该管自己的源，MA 按官方行为广播）。下面反向断言不得回潮。
       - name: Smoke test shim targets
         run: |
           set -euo pipefail
@@ -92,7 +93,7 @@ jobs:
           OUT=$(docker run --rm --platform linux/amd64 "$IMAGE" --help 2>&1 || true)
           printf '%s\n' "$OUT" > /tmp/shim-help.txt
           echo "$OUT" | grep -m1 '\[MF_SHIM\]' || true
-          for name in discovery sendspin universal_set_members membuf_source_not_found; do
+          for name in universal_set_members membuf_source_not_found; do
             echo "$OUT" | grep -qF "'$name': True" || {
               echo "shim 补丁未命中: $name"
               echo "$OUT"
@@ -116,6 +117,16 @@ jobs:
           fi
           if echo "$OUT" | grep -qF "'sendspin_flac': True"; then
             echo "sendspin_flac 已撤除（客户端首选 flac，官方即选 FLAC），不得回潮"
+            echo "$OUT"
+            exit 1
+          fi
+          if echo "$OUT" | grep -qF "'discovery': True"; then
+            echo "discovery 广告补丁已撤除（MA 按官方行为广播 _mass._tcp），不得回潮"
+            echo "$OUT"
+            exit 1
+          fi
+          if echo "$OUT" | grep -qF "'sendspin': True"; then
+            echo "sendspin 广告补丁已撤除（MA 按官方行为广播 Sendspin 服务），不得回潮"
             echo "$OUT"
             exit 1
           fi

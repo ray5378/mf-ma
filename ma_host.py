@@ -11,7 +11,11 @@
    `/flow/.../<player>.<codec>` 扩展名推导，本身即正确；Sendspin 客户端把 flac
    排在 supported_formats 首位，官方 `_ensure_preferred_format` 取
    `filter_encodable_formats(...)[0]` 已选 FLAC。现全部回到 MA 官方行为；
-3. 广告抑制：关闭 MA `_mass._tcp`、DACP/Sendspin 服务广告；MusicFlow 是唯一广告方；
+3. 广告抑制：**已撤除（2026-12-12）**。原先是关闭 MA `_mass._tcp` 与 Sendspin
+   服务的 mDNS 广告，让 MusicFlow 当唯一广告方。撤除理由：这两条削减的是 MA 自身
+   的正常产品行为，与我们的 `/rest/membuf/` 源无关，越过了「补丁只管自己的源与
+   自己的播放链路」这条边界；且 MF 与 MA 的服务类型、实例名、mDNS 主机名三层
+   互不重叠，共存不会产生记录冲突。MA 现按官方行为广播，HA 与第三方客户端可发现它；
 4. 唤醒窗口：注册 `musicflow/wake`，MF 通知后按协议重拨/立即发现一次，5s 节拍、
    上线即停、最长 180s；
 5. 版本探针：打印 MA 版本与 shim 目标是否命中，供 MusicFlow 契约测试读取；
@@ -62,8 +66,8 @@
    必须**仍按原样抛出**。
 
 补丁分两类，处置口径不同：
-- **兼容补丁**（discovery / sendspin / group_device_commands /
-  universal_set_members / membuf_source_not_found / wake_api、wake 相关私有属性
+- **兼容补丁**（group_device_commands / universal_set_members /
+  membuf_source_not_found / wake_api、wake 相关私有属性
   适配）：改变 MA 行为。每条都必须写清「为什么不能沿用 MA 原生行为」。上游修好后
   尽快撤除，撤除优先级高于「保持稳定」。
 - **观测补丁**（leader_probe）：只加日志不改行为，可长期保留。但它依赖的内部方法名
@@ -89,103 +93,6 @@ from typing import Any, Mapping
 
 log = logging.getLogger("musicflow.ma_shim")
 logging.basicConfig(level=os.environ.get("MF_SHIM_LOG_LEVEL", "INFO"))
-
-
-def _patch_discovery() -> bool:
-    """关掉 MA 自己的 `_mass._tcp` mDNS 广告（MusicFlow 是唯一广告方）。
-
-    两个 MA 实例/两套服务同时广告 `_mass._tcp` 时，客户端与 MF 的发现会互相
-    串台（240 实测：MF 的 `musicflow` 服务与 MA 的 `mass` 服务都被 HA 侧扫到，
-    同一台 MA 出现两条入口）。MF 只需要 MA 作为「后端」，不需要它被外界发现。
-
-    依赖锚点（MA 内部实现，升级必查）
-      - `music_assistant.controllers.discovery.DiscoveryController`
-      - `DiscoveryController._register_mass_service(self)`：无参协程，由
-        `DiscoveryController.setup()` 在启动时 await（2.10.16 实测
-        controller.py:97 与 :286 各调一次）。
-        核对：`grep -rn "_register_mass_service" music_assistant/controllers/discovery/`
-
-    不能动（改这里会静默坏掉）
-      - 必须保持**普通 async 方法**语义：覆盖成一个 `async def` 并 `return None`。
-        直接赋 `lambda: None` 会让 await 报 "object NoneType can't be used in
-        'await' expression"，MA 启动阶段就挂。
-      - 只覆盖 `_register_mass_service` 这一个方法，**不要动 `setup()`**：
-        provider 发现、zeroconf 实例初始化都在 `setup()` 里，动它会把所有设备
-        发现一起关掉。
-
-    撤除条件 / 替代方案
-      - 上游一旦提供官方开关（config option / env，如「不广告自身服务」），
-        改用官方开关并删掉本补丁（不留双重保险）。
-      - 若方法改名：去 `DiscoveryController.setup()` 里找对
-        `ServiceInfo("_mass._tcp...")` / `register_service` 的调用点，改挂那一处；
-        但**优先级仍是找官方开关**，不要在 shim 里长期接管 discovery 内部。
-    """
-    try:
-        from music_assistant.controllers.discovery import DiscoveryController
-    except Exception:  # noqa: BLE001
-        log.error("shim: 未找到 DiscoveryController")
-        return False
-
-    async def _register_mass_service(self: Any) -> None:
-        return None
-
-    DiscoveryController._register_mass_service = _register_mass_service
-    log.info("shim: MA _mass._tcp 广告已关闭")
-    return True
-
-
-def _patch_sendspin() -> bool:
-    """关掉 Sendspin 服务的 mDNS 地址播报（保留客户端发现）。
-
-    依赖锚点（MA 内部实现，升级必查）
-      - `aiosendspin.server.SendspinServer.start_server`，MA 2.10.16 实测签名：
-        `(self, port=8927, host="0.0.0.0", advertise_addresses=None,
-          *, discover_clients=True)`
-        核对：`python -c "import inspect;from aiosendspin.server import \
-               SendspinServer;print(inspect.signature(SendspinServer.start_server))"`
-
-    不能动（改这里会静默坏掉）
-      - **只把 `advertise_addresses` 置空**，`port` / `host` 必须原样透传：
-        MA 用它们决定监听端口，写死 8927 会在 MA 改默认端口后与客户端失配。
-      - `discover_clients` 必须保留透传且**保持默认 True**：ESP32 设备是靠
-        server 主动拨号连上来的，关掉发现等于设备永远不在线（现象：MA 里
-        esp32 设备 available=false 且日志零拨号）。
-      - 形参名必须与上游一致（`discover_clients` 是 keyword-only，MA 用关键字
-        传参；改名字会 TypeError，而这里没有兜底 ⇒ MA 启动失败）。
-
-    撤除条件 / 替代方案
-      - aiosendspin 若提供 `advertise=False` 之类开关（而非只能靠空列表），改用开关。
-      - MA 若提供「不广播服务地址」的配置项，改用它并删本补丁。
-      - 上游若给 `start_server` 增删参数：改为 `*args, **kwargs` 全量转发，
-        仅在 kwargs 里覆盖 `advertise_addresses=[]`。**不要**改成按位置传参，
-        上游一旦调换顺序就会静默把端口传错。
-    """
-    try:
-        from aiosendspin.server import SendspinServer
-    except Exception:  # noqa: BLE001
-        log.info("shim: 未安装 aiosendspin，跳过 Sendspin 广告补丁")
-        return False
-    original = SendspinServer.start_server
-
-    async def start_server(
-        self: Any,
-        port: int = 8927,
-        host: str = "0.0.0.0",
-        advertise_addresses: list[str] | None = None,
-        *,
-        discover_clients: bool = True,
-    ) -> None:
-        return await original(
-            self,
-            port=port,
-            host=host,
-            advertise_addresses=[],
-            discover_clients=discover_clients,
-        )
-
-    SendspinServer.start_server = start_server
-    log.info("shim: Sendspin 服务广告已关闭（保留客户端发现）")
-    return True
 
 
 def _patch_group_device_commands() -> bool:
@@ -1471,8 +1378,6 @@ def main() -> None:
     """
     version = _probe_version()
     results = {
-        "discovery": _patch_discovery(),
-        "sendspin": _patch_sendspin(),
         "group_device_commands": _patch_group_device_commands(),
         "universal_set_members": _patch_universal_set_members(),
         # MA 队列只 catch (MediaNotFoundError, AudioError)；MF 死源抛的

@@ -10,15 +10,15 @@ MusicFlow 专用的 Music Assistant sidecar 镜像：**官方 MA 镜像原样不
 |---|---|---|
 | ~~流直通~~ **已撤除（2026-12-10）** | ~~带 `musicflow_passthrough` 的 `PlayerMedia`，`resolve_stream_url` 直接返回原 URI~~ | B 迁移已完成：MF 只交原始字节（`/rest/membuf`），MA 必须走自己的 `/flow/` 出流，output plan（解码 → DSP → 编码）才生效。撤除前那两个代价（MA 侧 DSP 不生效、AirPlay 双层 EQ）随之消失。见 `SPEC.md` §2 |
 | ~~DIDL MIME~~ **已撤除（2026-12-11）** | ~~修正 DLNA `protocolInfo` 的 MIME 并把 `DLNA.ORG_FLAGS=0150` 改为 `0170`~~ | 实测多余：MA 的 DIDL MIME 取自 `resolve_stream_url` 生成的 `/flow/.../<player>.<codec>` 扩展名，本身即正确；`0170`（connectionStall）当年是为 MF 直出流的时长不准加的，B 迁移后 MA 自己掌握时长，回官方默认标志 |
-| 关闭 `_mass._tcp` 广告 | `DiscoveryController._register_mass_service` 置空 | 避免和 MusicFlow 抢发现入口；MusicFlow 是唯一广告方 |
-| 关闭 Sendspin 服务广告 | `SendspinServer.start_server(advertise_addresses=[])` | 保留客户端发现，不对外宣告 MA 的 Sendspin 服务 |
+| ~~关闭 `_mass._tcp` 广告~~ **已撤除（2026-12-12）** | ~~`DiscoveryController._register_mass_service` 置空~~ | 越过「补丁只管自己的源与自己的播放链路」这条边界：关掉的是 MA 自身的服务广告，与 `/rest/membuf/` 无关。且 MF 与 MA 的服务类型（`_musicflow._tcp` / `_mass._tcp`）、实例名、mDNS 主机名三层互不重叠，共存不会产生记录冲突。MA 现按官方行为广播，HA 与第三方客户端可发现它 |
+| ~~关闭 Sendspin 服务广告~~ **已撤除（2026-12-12）** | ~~`SendspinServer.start_server(advertise_addresses=[])`~~ | 同上。ESP32 是 sendspin 的 service 端、由 MA 主动拨号连它，MA 是否广告自身不影响我们的播放链路（`avahi-browse _sendspin._tcp` 实测仍是设备自己发的那条） |
 | ~~Sendspin 强制 FLAC~~ **已撤除（2026-12-11）** | ~~覆盖 `PlayerV1Role._ensure_preferred_format` 优先选 FLAC~~ | 实测空操作：官方 `_ensure_preferred_format` 取 `filter_encodable_formats(client 支持格式)[0]`，而 ESP32 客户端把 `flac` 排在 `supported_formats` 首位，官方本身就选 FLAC（现网日志从未出现「固定 FLAC」那一行） |
 | 组成员命令过滤 | 未认证且目标在组内的 `pause`/`stop` 一律忽略 | 成员切输入时设备侧发 STOP，MA 会重定向成停整组 |
 | 组成员 `set_members` | Universal Player（协议包装层）声明了 `SET_MEMBERS` 能力却没实现转发：把成员 id 映射到同协议域子播放器，再交给其**官方** `set_members` 执行 | 对「已在组内」的单台设备直投时 MA 先 ungroup，组长是 UniversalPlayer ⇒ 落到基类 `NotImplementedError`，整条 `play_media` 连带失败（MA 2.10.15 实测）。补的是 MA 官方同一转发模式漏掉的那一个方法，执行仍是官方实现 |
 | 死源归一 | `BuiltinProvider._get_media_info` 对 `/rest/membuf/` 源抛的 `InvalidDataError`（MF 5XX）改抛 `MediaNotFoundError` | MA 2.10.16 的 `load_next_queue_item` / 起播重试只 catch `(MediaNotFoundError, AudioError)`；漏网的 `InvalidDataError` 会冒到 sendspin `_produce_pending_chunks`（只有 try/finally）打死整个 playback 任务 —— 曲末静音到结束。归一后 MA 按官方语义标记 `available=False` 并跳到下一首 |
 | 版本信息页 | 给 MA webserver 挂免登录 `GET /mf/version`，展示 MF-MA 版本/commit/构建时间 + MA 上游版本 + 各补丁状态；加 `?format=json` 返回 JSON | 便于确认线上跑的是哪一版 |
 
-启动日志会打印一行 `[MF_SHIM] version=... targets={...} mf_version=... mf_commit=...`。**任一核心补丁没命中都体现在 `targets` 里**，CI 的 Smoke 会拦。已撤除的项不会再出现在 `targets` 里：`passthrough`（2026-12-10）、`airplay_cold_lead`（2026-12-11）。AirPlay 冷启动提前量回到 MA 官方的 `AIRPLAY_COLD_GROUP_START_LEAD_MS=2500`，**没有** `MF_AIRPLAY_COLD_LEAD_MS` 这个环境变量了 —— 时序口径是「MA 官方是多少就是多少」。目前验证到 MA `2.10.16`。
+启动日志会打印一行 `[MF_SHIM] version=... targets={...} mf_version=... mf_commit=...`。**任一核心补丁没命中都体现在 `targets` 里**，CI 的 Smoke 会拦。已撤除的项不会再出现在 `targets` 里：`passthrough`（2026-12-10）、`airplay_cold_lead`（2026-12-11）、`discovery` / `sendspin`（2026-12-12，服务广告回归 MA 官方行为）。AirPlay 冷启动提前量回到 MA 官方的 `AIRPLAY_COLD_GROUP_START_LEAD_MS=2500`，**没有** `MF_AIRPLAY_COLD_LEAD_MS` 这个环境变量了 —— 时序口径是「MA 官方是多少就是多少」。目前验证到 MA `2.10.16`。
 
 ## 版本信息页
 
@@ -43,7 +43,7 @@ MusicFlow 专用的 Music Assistant sidecar 镜像：**官方 MA 镜像原样不
 ```yaml
 services:
   ma:
-    image: ghcr.io/ray5378/mf-ma:0.4.0   # 本仓发版标签；上游 MA 版本在构建时由 ma_tag 决定
+    image: ghcr.io/ray5378/mf-ma:0.4.2   # 本仓发版标签；上游 MA 版本在构建时由 ma_tag 决定
     restart: unless-stopped
     network_mode: host
     volumes:
@@ -56,8 +56,8 @@ services:
   - `MF_MA_URL=http://127.0.0.1:8095`
   - `MF_MA_TOKEN=<在 MA 里生成>`
   - `MF_MA_CONTROL=on`
-  - `MF_ADVERTISE=0`（广告由 MusicFlow 负责）
-- 想升级 MA：**不用改版本号**，重新跑一次 workflow（push 本仓库或手动 dispatch）即可，默认产出 `:latest`；CI 的 Smoke 会校验核心补丁（`discovery/sendspin/universal_set_members/membuf_source_not_found`）是否都命中，并反向断言 `passthrough` / `airplay_cold_lead` / `didl` / `sendspin_flac` 不再出现（防止已撤除的补丁回潮），不中直接红。
+  - `MF_ADVERTISE=0`（MF 自身服务广告开关；MA 侧按官方行为广播 `_mass._tcp`，两者服务类型不同）
+- 想升级 MA：**不用改版本号**，重新跑一次 workflow（push 本仓库或手动 dispatch）即可，默认产出 `:latest`；CI 的 Smoke 会校验核心补丁（`universal_set_members/membuf_source_not_found`）是否都命中，并反向断言 `passthrough` / `airplay_cold_lead` / `didl` / `sendspin_flac` / `discovery` / `sendspin` 不再出现（防止已撤除的补丁回潮），不中直接红。
 
 ## 构建
 
@@ -66,7 +66,7 @@ services:
 1. `docker buildx build` 以 `MA_IMAGE_TAG`（默认 `latest`）为基础镜像；
 2. 产出 `linux/amd64` + `linux/arm64` 多架构镜像；
 3. 推到 `ghcr.io/<repo_owner>/mf-ma`，默认 tag 为 `latest` 与 `sha-<commit>`；**打 `v*` tag 时额外推 `:<version>` 与 `:v<version>`**（发版标签，内容固定）；
-4. 拉回刚推送的镜像跑 `--help`，断言 5 个 shim 补丁全部命中。
+4. 拉回刚推送的镜像跑 `--help`，断言剩余核心补丁全部命中，且已撤除项不得回潮。
 
 本地构建：
 

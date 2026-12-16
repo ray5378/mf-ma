@@ -93,7 +93,7 @@ jobs:
           OUT=$(docker run --rm --platform linux/amd64 "$IMAGE" --help 2>&1 || true)
           printf '%s\n' "$OUT" > /tmp/shim-help.txt
           echo "$OUT" | grep -m1 '\[MF_SHIM\]' || true
-          for name in universal_set_members membuf_source_not_found; do
+          for name in universal_set_members membuf_source_not_found prev_buffer_release; do
             echo "$OUT" | grep -qF "'$name': True" || {
               echo "shim 补丁未命中: $name"
               echo "$OUT"

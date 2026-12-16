@@ -28,7 +28,11 @@
    而队列的跳过分支只 catch `(MediaNotFoundError, AudioError)` ⇒ 异常冒到 sendspin
    producer 打死整个 playback 任务（表现为曲末静音到结束）。补丁把「仅 MF membuf
    源不可达」这一类归一为 `MediaNotFoundError`，交给 MA 既有的「标不可播 + 跳过」
-   机制（见 `_patch_membuf_source_not_found`）。
+   机制（见 `_patch_membuf_source_not_found`）；
+9. 上一首 PCM 缓冲延迟释放：MA 会把切走的那一首 PCM 一直留到再切下一首，投流
+   （crossfade 关闭）下只是给「点上一首」兜底，却常驻 30~60MB。补丁在切歌 N 秒
+   （默认 45s）后释放上一首缓冲，见 `_patch_prev_buffer_release`（方案 A，
+   2026-12-16）。
 
 启动方式：官方镜像 ENTRYPOINT 替换为 `python /ma_host.py`，脚本最后 `runpy`
 启动 MA 自身入口。
@@ -1307,6 +1311,257 @@ def _patch_membuf_source_not_found() -> bool:
     return True
 
 
+# ---------------------------------------------------------------------------
+# 上一首 PCM 缓冲延迟释放（方案 A，2026-12-16）
+#
+# 240 实测（2026-12-16）：MF 侧只留歌曲压缩源（FLAC/MP3 十几 MB，且 MF 切歌 15s
+# 后就放掉上一首）；MF-MA 侧留的是解码后的 PCM（一首 24bit 约 40~60MB），并且
+# MA 的 `_cleanup_stale_queue_buffers` 只清 `idx <= current_index - 2`，上一首
+# （`current_index - 1`）要一路留到再切下一首 —— 算上「下一首预缓冲」，MA 同时
+# 驻留 2~3 首 PCM（约 100~180MB）。投流队列当前 crossfade 关闭（日志
+# `crossfade: disabled`），这份上一首 PCM 只是让「点上一首」不回落 MF 冷路径。
+#
+# 方案 A：切歌 N 秒（默认 45s，远大于交叉淡入重叠；此时过渡早已结束）后，主动
+# 释放上一首的 PCM 缓冲。代价只有一个：N 秒后再点「上一首」会回落 MF 冷路径
+# 重新回源（与从更早曲目重播的路径一致，非新增故障面）；N 秒内点上一首不受影响。
+# ---------------------------------------------------------------------------
+
+DEFAULT_PREV_BUFFER_RELEASE_S = 45.0
+PREV_BUFFER_RELEASE_RETRY_S = 2.0
+_PREV_RELEASE_TASKS: dict[str, dict[str, Any]] = {}
+
+
+def _prev_buffer_release_delay() -> float:
+    """延迟秒数：默认 45s；env `MF_PREV_BUFFER_RELEASE_S`（>0）可调。"""
+    raw = os.environ.get("MF_PREV_BUFFER_RELEASE_S", "").strip()
+    if not raw:
+        return DEFAULT_PREV_BUFFER_RELEASE_S
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 0.0
+    if value > 0:
+        return value
+    log.warning(
+        "shim: MF_PREV_BUFFER_RELEASE_S=%r 非法（需 >0），回退默认 %.0fs",
+        raw,
+        DEFAULT_PREV_BUFFER_RELEASE_S,
+    )
+    return DEFAULT_PREV_BUFFER_RELEASE_S
+
+
+def _patch_prev_buffer_release() -> bool:
+    """切歌 N 秒（默认 45s）后释放「上一首」的 PCM 缓冲（省 30~60MB/首）。
+
+    依赖锚点（MA 内部实现，升级必查）
+      - `music_assistant.controllers.player_queues.stream_feeder.StreamFeederMixin
+        ._cleanup_stale_queue_buffers(queue_id, current_index)`：由
+        `PlayerQueuesController.track_loaded_in_buffer` 在每首第一个 chunk 时调用；
+        补丁在它 `await` 完成后给 `current_index - 1` 排延迟释放。
+      - `PlayerQueuesController._queue_data[queue_id]`（`PlayerQueueData`：`items` /
+        `session_id` / `transitioning` / `next_item_id_preparing` /
+        `next_item_id_enqueued`）
+      - `PlayerQueue.current_index` / `.current_item` / `.index_in_buffer`
+      - `QueueItem.streamdetails.buffer`（`AudioBuffer`），与官方清理同序：
+        先 `streamdetails.buffer = None` 再 `await buffer.clear()`
+      - `AudioBuffer.size_seconds` / `.chunk_size_bytes`（仅用于日志估算释放量）
+        核对：`grep -rn "def _cleanup_stale_queue_buffers" \
+               /app/venv/lib/python3.14/site-packages/music_assistant/controllers/player_queues/`
+
+    不能动（改这里会静默坏掉）
+      - **只能在 `_cleanup_stale_queue_buffers` 的 wrapper 里、`await original(...)`
+        之后排程**：此时官方已清掉 `<= current_index - 2`，我们再管
+        `current_index - 1`；反过来先排程会拿到切歌前的旧索引。
+      - **同一队列同一首已有待执行的释放任务时不要重置计时**：session 重建会让
+        `track_loaded_in_buffer` 对同一首再调一次，重置会把释放无限推迟。
+      - **fire 时必须逐项复核，任一不满足就放弃 clear**：队列/条目还在、`session_id`
+        仍非空、`current_index` 有值且目标 `idx < current_index`、目标不是
+        `queue.current_item`、不是 `next_item_id_preparing` / `next_item_id_enqueued`、
+        不在 `transitioning`（为 True 时最多重试 5 次×2s）、buffer 还在。少一条都可能
+        清掉正在播/正要播的曲目（断音/无声）。
+      - **必须先摘引用再 `await clear()`**（与官方 `_cleanup_queue_audio_data` 同序）：
+        反序会在生产者取消的等待窗口里被新会话重新 attach 到已清空的 buffer。
+      - **一切异常吞掉只记 debug**，不能把队列主流程带崩；任务只做一次性释放
+        （buffer 已被官方清理时幂等跳过），不常驻、每队列至多一个待执行任务。
+      - 默认 45s 必须大于 MA 交叉淡入重叠时长（默认 8s，配置项
+        `crossfade_duration`）；若日后开启 crossfade 且调大重叠，须同步调大
+        `MF_PREV_BUFFER_RELEASE_S`。
+      - 只释放 `AudioBuffer`（PCM），不碰 `streamdetails` 其它字段，也不碰下一首
+        预缓冲（`current_index + 1` 由 MA 的 `prepare_next_audio_buffer` 管）。
+      - `targets` 的 key 固定为 `prev_buffer_release`（CI smoke 正向断言依赖它）。
+
+    撤除条件 / 替代方案
+      - MA 官方若自带「上一首缓冲延迟释放 / 按需淘汰」，删本补丁。
+      - `_cleanup_stale_queue_buffers` 改名或不再由 `track_loaded_in_buffer` 触发：
+        `targets` 变 False，按上面锚点重挂或撤除。
+      - `PlayerQueueData` 字段改名时：守卫会因取不到属性偏保守（跳过释放，内存
+        收益回退但无害）；升级后核对字段名并确认 240 出现释放日志即可。
+    """
+    try:
+        from music_assistant.controllers.player_queues.stream_feeder import (
+            StreamFeederMixin,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("shim: 上一首缓冲延迟释放补丁跳过: %s", exc)
+        return False
+
+    original = getattr(StreamFeederMixin, "_cleanup_stale_queue_buffers", None)
+    if original is None:
+        log.warning("shim: 未找到 _cleanup_stale_queue_buffers，上一首延迟释放跳过")
+        return False
+    if getattr(original, "_mf_prev_buffer_release", False):
+        return True
+
+    import asyncio as _asyncio
+
+    delay = _prev_buffer_release_delay()
+
+    def _cancel_pending(queue_id: str) -> None:
+        entry = _PREV_RELEASE_TASKS.pop(queue_id, None)
+        task = entry.get("task") if entry else None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _release_later(
+        self_obj: Any, queue_id: str, item_id: str, wait_s: float
+    ) -> None:
+        try:
+            await _asyncio.sleep(wait_s)
+            queue_data = getattr(self_obj, "_queue_data", {}).get(queue_id)
+            if queue_data is None:
+                return
+            # 交叉淡入 / 会话切换在途：有界等待，仍为 True 则本轮放弃（下次切歌再来）
+            for _ in range(5):
+                if not getattr(queue_data, "transitioning", False):
+                    break
+                await _asyncio.sleep(PREV_BUFFER_RELEASE_RETRY_S)
+            if getattr(queue_data, "transitioning", False):
+                log.debug(
+                    "shim: 上一首延迟释放跳过（队列仍在过渡）queue=%s item=%s",
+                    queue_id,
+                    item_id,
+                )
+                return
+            if getattr(queue_data, "session_id", None) is None:
+                # 没有活跃会话：停止/清空路径的官方清理会兜底释放
+                return
+            items = list(getattr(queue_data, "items", None) or [])
+            idx = next(
+                (
+                    i
+                    for i, it in enumerate(items)
+                    if getattr(it, "queue_item_id", None) == item_id
+                ),
+                None,
+            )
+            if idx is None:
+                return
+            queue = None
+            try:
+                queue = self_obj.get(queue_id)
+            except Exception:  # noqa: BLE001
+                queue = None
+            cur_index = getattr(queue, "current_index", None)
+            if cur_index is None:
+                cur_index = getattr(queue, "index_in_buffer", None)
+            if cur_index is None:
+                return
+            current_item = getattr(queue, "current_item", None)
+            if (
+                current_item is not None
+                and getattr(current_item, "queue_item_id", None) == item_id
+            ):
+                return  # 用户点回上一首：已重新成为当前曲，保留
+            if idx >= cur_index:
+                return  # 已成为当前/后续曲
+            if item_id in (
+                getattr(queue_data, "next_item_id_preparing", None),
+                getattr(queue_data, "next_item_id_enqueued", None),
+            ):
+                return
+            item = items[idx]
+            streamdetails = getattr(item, "streamdetails", None)
+            buffer = (
+                getattr(streamdetails, "buffer", None)
+                if streamdetails is not None
+                else None
+            )
+            if buffer is None:
+                return
+            try:
+                freed_mb = (
+                    buffer.size_seconds * buffer.chunk_size_bytes
+                ) / (1024.0 * 1024.0)
+            except Exception:  # noqa: BLE001
+                freed_mb = 0.0
+            # 与 MA 官方清理同序：先摘掉引用再清空
+            streamdetails.buffer = None
+            await buffer.clear()
+            log.info(
+                "shim: 延迟释放上一首 PCM 缓冲 queue=%s item=%s ~%.1fMB（切歌后 %gs）",
+                queue_id,
+                item_id,
+                freed_mb,
+                wait_s,
+            )
+        except _asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.debug(
+                "shim: 上一首延迟释放失败 queue=%s item=%s: %s",
+                queue_id,
+                item_id,
+                exc,
+            )
+        finally:
+            entry = _PREV_RELEASE_TASKS.get(queue_id)
+            task = entry.get("task") if entry else None
+            if task is _asyncio.current_task():
+                _PREV_RELEASE_TASKS.pop(queue_id, None)
+
+    def _schedule(self_obj: Any, queue_id: str, current_index: int) -> None:
+        queue_data = getattr(self_obj, "_queue_data", {}).get(queue_id)
+        items = list(getattr(queue_data, "items", None) or [])
+        prev_index = current_index - 1
+        if prev_index < 0 or prev_index >= len(items):
+            _cancel_pending(queue_id)
+            return
+        item = items[prev_index]
+        item_id = str(getattr(item, "queue_item_id", "") or "")
+        if not item_id:
+            return
+        streamdetails = getattr(item, "streamdetails", None)
+        if streamdetails is None or getattr(streamdetails, "buffer", None) is None:
+            return
+        entry = _PREV_RELEASE_TASKS.get(queue_id)
+        if entry is not None and entry.get("item_id") == item_id:
+            task = entry.get("task")
+            if task is not None and not task.done():
+                return  # 同一首已有待执行任务：不重置计时
+        _cancel_pending(queue_id)
+        task = _asyncio.create_task(
+            _release_later(self_obj, queue_id, item_id, delay),
+            name=f"mf_prev_buffer_release_{queue_id}",
+        )
+        _PREV_RELEASE_TASKS[queue_id] = {"task": task, "item_id": item_id}
+
+    @wraps(original)
+    async def _cleanup_with_prev_release(
+        self_obj: Any, queue_id: str, current_index: int, *args: Any, **kwargs: Any
+    ) -> Any:
+        result = await original(self_obj, queue_id, current_index, *args, **kwargs)
+        try:
+            _schedule(self_obj, queue_id, current_index)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("shim: 上一首延迟释放排程失败 queue=%s: %s", queue_id, exc)
+        return result
+
+    _cleanup_with_prev_release._mf_prev_buffer_release = True  # type: ignore[attr-defined]
+    StreamFeederMixin._cleanup_stale_queue_buffers = _cleanup_with_prev_release  # type: ignore[method-assign]
+    log.info("shim: 上一首缓冲延迟释放已安装（切歌后 %gs 释放）", delay)
+    return True
+
+
 def _patch_wake_api() -> bool:
     """注册 `musicflow/wake`。用 MA 官方扩展点，不包装任何业务逻辑。
 
@@ -1383,6 +1638,8 @@ def main() -> None:
         # MA 队列只 catch (MediaNotFoundError, AudioError)；MF 死源抛的
         # InvalidDataError 会把 sendspin playback 任务打死（曲末静音）。
         "membuf_source_not_found": _patch_membuf_source_not_found(),
+        # 切歌 N 秒后释放上一首 PCM 缓冲（默认 45s，方案 A）
+        "prev_buffer_release": _patch_prev_buffer_release(),
         "wake_api": _patch_wake_api(),
         # 只观测不改行为；命中与否不影响 fail-fast（见下）。
         "leader_probe": _patch_leader_probe(),

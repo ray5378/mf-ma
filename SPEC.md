@@ -22,6 +22,7 @@ shim 是「让 MA 能正确接管 MF 的三协议播放」的**兼容补丁集�
 | --- | --- | --- |
 | 协议兼容 | 修正 MA 对 MF 源的 MIME / DIDL / 格式协商 | **无**（`_patch_didl` / `_patch_sendspin_codec` 已于 2026-12-11 撤除：MIME 由 MA 从流 URL 扩展名推导，Sendspin 客户端把 flac 排首位、官方即选 FLAC —— 两者都不再需要偏离官方） |
 | 队列语义 | MF 源不可达时把 MA 的异常归一成它自己的「不可播」语义 | `_patch_membuf_source_not_found`（`/rest/membuf/` 源的 `InvalidDataError` → `MediaNotFoundError`，使队列的 skip 分支生效，而不是打死 sendspin playback 任务） |
+| 队列语义 | 清空队列（MF 整队切换前）时官方 `_clear` 只清 items 与缓冲、不动 `session_id`，旧 flow 流仍有效；补丁在 `_clear` 之后调 `_end_session` 结束旧流会话，并取消在途的起播/预灌/预缓冲定时器，保证「先清空 → 再出流」 | `_patch_clear_flow_reset`（2026-12-22 新增；退场条件：MA 官方 `_clear` 自带结束会话，或 MF 改用 `REPLACE` 做整队切换） |
 | 内存回收 | MA 的 `_cleanup_stale_queue_buffers` 只清 `<= current_index - 2`，上一首 PCM（一首 30~60MB）要留到再切下一首。切歌后延迟 N 秒（默认 45s，env `MF_PREV_BUFFER_RELEASE_S`，须大于交叉淡入重叠时长；仅 >0 生效）一次性释放上一首缓冲。非常驻定时器：每队列至多一个待执行任务，切歌/回退即取消或到点复核跳过；仅释放 `AudioBuffer`，不动下一首预缓冲。适用 MA 2.10.16（240 实测） | `_patch_prev_buffer_release`（2026-12-16 新增，方案 A；退场条件：MA 官方提供上一首缓冲延迟释放/按需淘汰） |
 | 发现边界 | 避免 MA 与 MF 抢发现入口 | `_patch_discovery`、`_patch_sendspin`（广告抑制） |
 | 设备命令语义 | 组成员误发命令的过滤 | `_patch_group_device_commands` |

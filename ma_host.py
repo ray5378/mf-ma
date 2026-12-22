@@ -33,6 +33,10 @@
    （crossfade 关闭）下只是给「点上一首」兜底，却常驻 30~60MB。补丁在切歌 N 秒
    （默认 45s）后释放上一首缓冲，见 `_patch_prev_buffer_release`（方案 A，
    2026-12-16）。
+10. 清空队列联动结束流会话：官方 `_clear` 只清 items 与缓冲、不动 `session_id`，
+    旧 flow 流在切换队列时仍有效；补丁让 `_clear` 顺带 `_end_session` 并取消在途
+    起播/预灌任务，配合 MF 整队切换起播前的 `player_queues/clear`（见
+    `_patch_clear_flow_reset`，2026-12-22）。
 
 启动方式：官方镜像 ENTRYPOINT 替换为 `python /ma_host.py`，脚本最后 `runpy`
 启动 MA 自身入口。
@@ -1562,6 +1566,123 @@ def _patch_prev_buffer_release() -> bool:
     return True
 
 
+# ---------------------------------------------------------------------------
+# 清空队列联动结束流会话（2026-12-22）
+#
+# 240 实测（2026-12-22）：MF 切换播放队列（POST /v1/play 整队替换）时 MA 队列里
+# 还留着旧队列的项与 PCM 缓冲（syncgroup 队列累计 109 项旧项）。MF 的 play 语义
+# 只是插到 committed_index + 1 并播放新项，旧项/旧缓冲不动 —— 切换瞬间旧 flow
+# 会话仍在把旧曲的 PCM 送往设备，表现为「显示新队列首曲、出声旧曲」，等旧曲播完
+# 切歌才恢复。MF 侧在整队切换起播前会先发 `player_queues/clear(skip_stop)`；
+# 但官方 `_clear` 只清 items 与缓冲，**不动 session_id**，旧 flow 流的
+# `_superseded()` 仍为 False（它只比较 `pq_data.session_id`），旧流要等新
+# `play_index` 换 session 才退。本补丁让 `_clear` 顺带结束该队列的流会话
+# （`_end_session`），并取消在途的起播/预灌/预缓冲定时器，保证「先清空 → 再出流」
+# 之间旧流立刻作废、旧缓冲立即释放。
+# ---------------------------------------------------------------------------
+
+
+def _patch_clear_flow_reset() -> bool:
+    """队列清空时一并结束流会话并取消在途任务（配合 MF 整队切换先清缓存）。
+
+    依赖锚点（MA 内部实现，升级必查）
+      - `music_assistant.controllers.player_queues.controller.PlayerQueuesController._clear`
+        （`clear` 命令与 `_enqueue_with_option` 的 ended 清空都走它）
+      - `PlayerQueuesController._end_session(queue_data, session_id)`
+        （把 `queue_data.session_id` 置 None 并释放该会话音频）
+      - `PlayerQueuesController._set_transitioning(queue_id, False)`
+      - `mass.cancel_timer` / `mass.cancel_task`（与 `stop()` 同一组任务 id：
+        `queue_play_index_{queue_id}` / `preload_next_item_{queue_id}` /
+        `enqueue_next_item_{queue_id}` / `prepare_next_audio_buffer_{queue_id}`）
+      - 模块级 `_PREV_RELEASE_TASKS`（本文件上一首延迟释放的待执行任务表）
+
+    不能动（改这里会静默坏掉）
+      - 必须在 `original(...)` **之后**做清理：`_clear` 里已经同步把
+        `current_index` / `current_item` / `index_in_buffer` 置 None 并清空 items，
+        提前结束会话会让 `_clear` 的 `store_sources` / `audio_processing.clear`
+        与队列状态对不上。
+      - 只在 `session_id is not None` 时调 `_end_session`：`_clear(skip_stop=True)`
+        在 `_enqueue_with_option`（ended 队列）也会被调用，此时可能本来就没有会话。
+      - 失败一律吞掉只记 debug：清空是主流程，补丁不能把 `_clear` 带崩。
+      - 不 stop 播放器：整队切换后紧接的 `play_media` 需要复用正在运行的输出流
+        （MA 的 AirPlay 暖路径 `stream.session.replace` 才不会走 11s 冷启动）。
+        这里只结束会话/清缓冲，不动 player。
+
+    撤除条件 / 替代方案
+      - MA 官方若在 `_clear` 里自己结束会话/取消这些任务，删本补丁。
+      - `_clear` / `_end_session` 改名或签名变化：`targets` 变 False，按锚点重挂或撤除。
+      - 若未来 MF 改用 MA 官方 `REPLACE` 语义做整队切换（不经过 `_clear`），
+        本补丁不再被触发，可随 MF 侧一起删。
+    """
+    try:
+        from music_assistant.controllers.player_queues.controller import (
+            PlayerQueuesController,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("shim: 清空队列结束会话补丁跳过: %s", exc)
+        return False
+
+    original = getattr(PlayerQueuesController, "_clear", None)
+    if original is None:
+        log.warning("shim: 未找到 PlayerQueuesController._clear，清空队列结束会话跳过")
+        return False
+    if getattr(original, "_mf_clear_flow_reset", False):
+        return True
+
+    @wraps(original)
+    def _clear_with_flow_reset(
+        self_obj: Any, queue_id: str, skip_stop: bool = False, *args: Any, **kwargs: Any
+    ) -> Any:
+        result = original(self_obj, queue_id, skip_stop, *args, **kwargs)
+        try:
+            queue_data = getattr(self_obj, "_queue_data", {}).get(queue_id)
+            if queue_data is None:
+                return result
+            mass = getattr(self_obj, "mass", None)
+            if mass is not None:
+                for task_id in (
+                    f"queue_play_index_{queue_id}",
+                    f"enqueue_next_item_{queue_id}",
+                ):
+                    try:
+                        mass.cancel_timer(task_id)
+                    except Exception:  # noqa: BLE001
+                        pass
+                for task_id in (
+                    f"preload_next_item_{queue_id}",
+                    f"enqueue_next_item_{queue_id}",
+                    f"prepare_next_audio_buffer_{queue_id}",
+                ):
+                    try:
+                        mass.cancel_task(task_id)
+                    except Exception:  # noqa: BLE001
+                        pass
+            try:
+                self_obj._set_transitioning(queue_id, False)
+            except Exception:  # noqa: BLE001
+                pass
+            session_id = getattr(queue_data, "session_id", None)
+            if session_id is not None:
+                self_obj._end_session(queue_data, session_id)
+                log.info(
+                    "shim: 清空队列同时结束流会话 queue=%s session=%s",
+                    queue_id,
+                    session_id,
+                )
+            entry = _PREV_RELEASE_TASKS.pop(queue_id, None)
+            task = entry.get("task") if entry else None
+            if task is not None and not task.done():
+                task.cancel()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("shim: 清空队列清理失败 queue=%s: %s", queue_id, exc)
+        return result
+
+    _clear_with_flow_reset._mf_clear_flow_reset = True  # type: ignore[attr-defined]
+    PlayerQueuesController._clear = _clear_with_flow_reset  # type: ignore[method-assign]
+    log.info("shim: 清空队列联动结束流会话已安装")
+    return True
+
+
 def _patch_wake_api() -> bool:
     """注册 `musicflow/wake`。用 MA 官方扩展点，不包装任何业务逻辑。
 
@@ -1640,6 +1761,8 @@ def main() -> None:
         "membuf_source_not_found": _patch_membuf_source_not_found(),
         # 切歌 N 秒后释放上一首 PCM 缓冲（默认 45s，方案 A）
         "prev_buffer_release": _patch_prev_buffer_release(),
+        # 清空队列（MF 整队切换前）联动结束流会话 + 取消在途任务
+        "clear_flow_reset": _patch_clear_flow_reset(),
         "wake_api": _patch_wake_api(),
         # 只观测不改行为；命中与否不影响 fail-fast（见下）。
         "leader_probe": _patch_leader_probe(),

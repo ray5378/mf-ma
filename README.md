@@ -45,7 +45,7 @@ MusicFlow 专用的 Music Assistant sidecar 镜像：**官方 MA 镜像原样不
 ```yaml
 services:
   ma:
-    image: ghcr.io/ray5378/mf-ma:0.4.3   # 本仓发版标签；上游 MA 版本在构建时由 ma_tag 决定
+    image: ghcr.io/ray5378/mf-ma:0.4.4   # 本仓发版标签；上游 MA 版本在构建时由 ma_tag 决定
     restart: unless-stopped
     network_mode: host
     volumes:

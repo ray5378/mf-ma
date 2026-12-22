@@ -7,16 +7,16 @@ on:
   workflow_dispatch:
     inputs:
       ma_tag:
-        description: "上游 MA 镜像 tag（默认钉 2.10.16：shim 补丁按该版本适配；升 MA 需先适配补丁）"
+        description: "上游 MA 镜像 tag（默认钉 2.11.1：shim 补丁按该版本适配；升 MA 需先适配补丁）"
         required: false
-        default: "2.10.16"
+        default: "2.11.1"
 
 permissions:
   contents: read
   packages: write
 
 env:
-  MA_IMAGE_TAG: ${{ inputs.ma_tag || '2.10.16' }}
+  MA_IMAGE_TAG: ${{ inputs.ma_tag || '2.11.1' }}
 
 concurrency:
   group: build-${{ github.ref }}
@@ -101,13 +101,18 @@ jobs:
           OUT=$(docker run --rm --platform linux/amd64 "$IMAGE" --help 2>&1 || true)
           printf '%s\n' "$OUT" > /tmp/shim-help.txt
           echo "$OUT" | grep -m1 '\[MF_SHIM\]' || true
-          for name in universal_set_members membuf_source_not_found prev_buffer_release clear_flow_reset; do
+          for name in membuf_source_not_found prev_buffer_release clear_flow_reset; do
             echo "$OUT" | grep -qF "'$name': True" || {
               echo "shim 补丁未命中: $name"
               echo "$OUT"
               exit 1
             }
           done
+          if echo "$OUT" | grep -qF "'universal_set_members': True"; then
+            echo "universal_set_members 已随升级 MA 2.11.1 撤除（上游原生实现），不得回潮"
+            echo "$OUT"
+            exit 1
+          fi
           if echo "$OUT" | grep -qF "'passthrough': True"; then
             echo "passthrough 补丁已随 B 迁移撤除，不得回潮"
             echo "$OUT"

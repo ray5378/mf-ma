@@ -23,10 +23,10 @@ shim 是「让 MA 能正确接管 MF 的三协议播放」的**兼容补丁集�
 | 协议兼容 | 修正 MA 对 MF 源的 MIME / DIDL / 格式协商 | **无**（`_patch_didl` / `_patch_sendspin_codec` 已于 2026-12-11 撤除：MIME 由 MA 从流 URL 扩展名推导，Sendspin 客户端把 flac 排首位、官方即选 FLAC —— 两者都不再需要偏离官方） |
 | 队列语义 | MF 源不可达时把 MA 的异常归一成它自己的「不可播」语义 | `_patch_membuf_source_not_found`（`/rest/membuf/` 源的 `InvalidDataError` → `MediaNotFoundError`，使队列的 skip 分支生效，而不是打死 sendspin playback 任务） |
 | 队列语义 | 清空队列（MF 整队切换前）时官方 `_clear` 只清 items 与缓冲、不动 `session_id`，旧 flow 流仍有效；补丁在 `_clear` 之后调 `_end_session` 结束旧流会话，并取消在途的起播/预灌/预缓冲定时器，保证「先清空 → 再出流」 | `_patch_clear_flow_reset`（2026-12-22 新增；退场条件：MA 官方 `_clear` 自带结束会话，或 MF 改用 `REPLACE` 做整队切换） |
-| 内存回收 | MA 的 `_cleanup_stale_queue_buffers` 只清 `<= current_index - 2`，上一首 PCM（一首 30~60MB）要留到再切下一首。切歌后延迟 N 秒（默认 45s，env `MF_PREV_BUFFER_RELEASE_S`，须大于交叉淡入重叠时长；仅 >0 生效）一次性释放上一首缓冲。非常驻定时器：每队列至多一个待执行任务，切歌/回退即取消或到点复核跳过；仅释放 `AudioBuffer`，不动下一首预缓冲。适用 MA 2.10.16（240 实测） | `_patch_prev_buffer_release`（2026-12-16 新增，方案 A；退场条件：MA 官方提供上一首缓冲延迟释放/按需淘汰） |
+| 内存回收 | MA 2.11.1 的 `audio_in_scope` 仍把上一首（`_played_before`，eof 且无错）留在队列 scope 里，上一首 PCM（一首 30~60MB）要留到再切下一首。切歌后延迟 N 秒（默认 45s，env `MF_PREV_BUFFER_RELEASE_S`，须大于交叉淡入重叠时长；仅 >0 生效）后让上一首脱离 scope，由官方 `release_unneeded_audio` → `release_if_unneeded` 释放。非常驻定时器：每队列至多一个待执行任务，切歌/回退即取消或到点复核跳过；到期前点回上一首自动重新纳入 scope；不动下一首预缓冲。适用 MA 2.11.1（240 实测） | `_patch_prev_buffer_release`（2026-12-16 新增，2026-12-22 适配 MA 2.11.1；退场条件：MA 官方提供上一首缓冲延迟释放/按需淘汰） |
 | 发现边界 | 避免 MA 与 MF 抢发现入口 | `_patch_discovery`、`_patch_sendspin`（广告抑制） |
 | 设备命令语义 | 组成员误发命令的过滤 | `_patch_group_device_commands` |
-| 设备命令语义 | MA 自身缺口：Universal Player 声明了 `set_members` 但未实现，组内单台设备直投时整条 `play_media` 失败 —— 把成员 id 映射到同协议子播放器后转交其 `set_members` | `_patch_universal_set_members` |
+| 设备命令语义 | ~~MA 自身缺口：Universal Player 声明了 `set_members` 但未实现~~ **已撤除（2026-12-22）**：MA 2.11.1 重写 Player/PlayerProtocol 模型，`sync_group` / `universal_group` 均原生实现 `set_members` | **无**（`_patch_universal_set_members` 已随升级 MA 2.11.1 撤除） |
 | 时序观测 | 只记日志、不改行为的换主路径探针 | `_patch_leader_probe` |
 | 时序调参 | 冷启动提前量等经验值 | **无**（`_patch_airplay_cold_lead` 已于 2026-12-11 撤除：AirPlay 冷启动提前量回 MA 官方 `AIRPLAY_COLD_GROUP_START_LEAD_MS=2500`，不再有 `MF_AIRPLAY_COLD_LEAD_MS`） |
 | 可观测性 | 版本信息页 | `_patch_version_page` |
@@ -73,7 +73,7 @@ MF 侧 AirPlay / DLNA / Sendspin 的 mint 全部指向 `/rest/membuf/<稳定签�
 - ~~「passthrough 失败直接退出（exit 2）」的规则在 B 迁移期间保持，退场时一并删除。~~ **已随补丁一并删除**，同时 CI Smoke 增加了「`passthrough` 不得回潮」的反向断言。
 - 新增补丁必须在本文件 §1.1 登记类型与理由。
 - **参数默认值口径（2026-12-11 定）**：凡 MA 官方已有同名常量/默认值的行为参数，shim **不得**私有覆盖，也**不得**为此另设 `MF_*` 环境变量。想偏离必须先在 §1.1 登记 deviation（写明 MA 出处行号、偏离幅度、退场条件），否则一律按官方值跑。`MF_AIRPLAY_COLD_LEAD_MS` 就是违反这条的反面例子：默认压到 1000ms、生产却用 env 顶回 2500ms，等于多一个变量换来零收益。
-- 修改 MA 内部 API 时，必须记录**适用的 MA 版本范围**（当前验证到 `2.10.15`），并在版本页显示命中状态。
+- 修改 MA 内部 API 时，必须记录**适用的 MA 版本范围**（当前验证到 `2.11.1`），并在版本页显示命中状态。
 - 自有配置只能写 `/data/mf-shim/`，不得写镜像内路径（容器重建即丢）。
 
 ## 4. 与 MF 主仓的对应

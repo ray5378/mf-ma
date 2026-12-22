@@ -21,18 +21,19 @@
 5. 版本探针：打印 MA 版本与 shim 目标是否命中，供 MusicFlow 契约测试读取；
 6. 组长探针：只记日志不改行为——换主两个入口、移除受理、桥起流放弃各埋一条，
    用来判定「组长断电」走的是无缝换主还是能力表校验循环（见 `_patch_leader_probe`）；
-7. UniversalPlayer.set_members 转发：MA 的 universal player 聚合了 set_members 能力
-   却没实现 ⇒ 组内单台设备直投时整条 play_media 失败；补丁把成员 id 映射到同协议
-   子播放器后转交其 set_members（见 `_patch_universal_set_members`）；
+7. UniversalPlayer.set_members 转发：**已撤除（2026-12-22，随升级 MA 2.11.1）**。
+   MA 2.11.1 重写 Player/PlayerProtocol 模型并移除 `universal_player` provider；
+   `sync_group` / `universal_group` 均原生实现 `set_members`，组内单台设备直投走
+   新分组计划（`grouping.py`）调用协议自身的 `set_members`，不再需要转发补丁；
 8. membuf 死源归一：MF 的 `/rest/membuf/` 源返 5XX 时 MA 抛 `InvalidDataError`，
    而队列的跳过分支只 catch `(MediaNotFoundError, AudioError)` ⇒ 异常冒到 sendspin
    producer 打死整个 playback 任务（表现为曲末静音到结束）。补丁把「仅 MF membuf
    源不可达」这一类归一为 `MediaNotFoundError`，交给 MA 既有的「标不可播 + 跳过」
    机制（见 `_patch_membuf_source_not_found`）；
-9. 上一首 PCM 缓冲延迟释放：MA 会把切走的那一首 PCM 一直留到再切下一首，投流
-   （crossfade 关闭）下只是给「点上一首」兜底，却常驻 30~60MB。补丁在切歌 N 秒
-   （默认 45s）后释放上一首缓冲，见 `_patch_prev_buffer_release`（方案 A，
-   2026-12-16）。
+9. 上一首 PCM 缓冲延迟释放：MA 2.11.1 的 `audio_in_scope` 仍把「上一首（eof 且无错）」
+   留在队列 scope 里，切歌后 PCM 仍要留到再切下一首（常驻 30~60MB）。补丁在切歌 N 秒
+   （默认 45s）后让上一首脱离 scope，再由官方 `release_unneeded_audio` 释放，见
+   `_patch_prev_buffer_release`（2026-12-16 新增，2026-12-22 适配 MA 2.11.1）。
 10. 清空队列联动结束流会话：官方 `_clear` 只清 items 与缓冲、不动 `session_id`，
     旧 flow 流在切换队列时仍有效；补丁让 `_clear` 顺带 `_end_session` 并取消在途
     起播/预灌任务，配合 MF 整队切换起播前的 `player_queues/clear`（见
@@ -74,9 +75,8 @@
    必须**仍按原样抛出**。
 
 补丁分两类，处置口径不同：
-- **兼容补丁**（group_device_commands / universal_set_members /
-  membuf_source_not_found / wake_api、wake 相关私有属性
-  适配）：改变 MA 行为。每条都必须写清「为什么不能沿用 MA 原生行为」。上游修好后
+- **兼容补丁**（group_device_commands / membuf_source_not_found /
+  wake_api、wake 相关私有属性适配）：改变 MA 行为。每条都必须写清「为什么不能沿用 MA 原生行为」。上游修好后
   尽快撤除，撤除优先级高于「保持稳定」。
 - **观测补丁**（leader_probe）：只加日志不改行为，可长期保留。但它依赖的内部方法名
   一旦消失就会**静默失效**（targets 为 False 时不再埋点，日志里看不到 PROBE 行）。
@@ -1054,176 +1054,6 @@ async def mf_wake(proto: str, target: str, ttl_s: int = 180) -> dict[str, Any]:
     return {"ok": True, "active": True, "ttl_s": ttl}
 
 
-def _patch_universal_set_members() -> bool:
-    """给 UniversalPlayer 补上 set_members 转发（组内单台设备直投的必要条件）。
-
-    背景（240 实测 2026-12-11）：
-    对「已在组内」的单台设备直接 play_media 时，MA 的
-    `_release_player_for_play_media` 走 `cmd_ungroup`（该设备 state.synced_to =
-    组长），组长是 UniversalPlayer，于是 `_handle_set_members` 把它当 native parent
-    调 `set_members`。问题在于 UniversalPlayer 的 `supported_features` 是**从活动
-    输出协议播放器聚合**来的（所以对外声明有 set_members），但它自己没实现 ——
-    落到 `Player.set_members` 的 NotImplementedError：
-
-        Calling set_members on native player esp32-player2 with add=[], remove=['upf61d7e4a']
-        WARNING player_queues/play_media: set_members needs to be implemented when
-                PlayerFeature.SET_MEMBERS is set
-
-    MA 2.10.15 的 `ProtocolBackedPlayer` 只转发 play/pause/seek/shuffle/repeat，
-    没有 set_members —— 这是 MA 对「universal player 当同步组长」这一组合的缺口。
-
-    shim 的做法：把 add/remove 的成员 id 映射成**与活动输出协议同域**的协议子播放器
-    id（Universal Player 的 output protocol 就是同域子播放器，如 HiVi 的
-    `spb_00226cffa0c0`），再交给该协议播放器自己的 set_members 执行。协议播放器
-    不认识 universal 层的 id（`sendspin` provider 里直接 `cast(SendspinPlayer)`），
-    所以这层映射是必须的，不能把 id 原样传下去。
-
-    失败/无法映射时只记日志、**不抛异常**：让 outer 的 play_media 继续（宁可留在组内
-    响，也不要把整条起播打断 —— MA 里 5s 的 wait_for_player_update 超时会连带失败）。
-
-    依赖锚点（MA 内部实现，升级必查）
-      - `music_assistant.models.player.PlayerFeature.SET_MEMBERS`（枚举成员名）
-      - `music_assistant.providers.universal_player.player.UniversalPlayer.set_members`
-        （原本继承 `Player.set_members` → NotImplementedError，这是缺口本身）
-      - `UniversalPlayer._get_active_output_protocol_player()`（当前承载音频的协议播放器）
-      - `UniversalPlayer._backing_protocol_player_ids()` / `_protocol_player_ids`
-      - `player.state.active_group` / `.synced_to`、`player.protocol_parent_id`
-      - `player.active_output_protocol`（Universal 包装层上的当前输出协议 id）
-      - `player.provider.domain`（判「同协议域」）
-        核对：`python -c "from music_assistant.providers.universal_player.player import \
-               UniversalPlayer as U; print([n for n in dir(U) if 'protocol' in n])"`
-
-    不能动（改这里会静默坏掉）
-      - **成员 id 必须映射到与 delegate 同协议域**，不能原样下传：协议 provider 内部
-        是 `cast(SendspinPlayer)` / `cast(AirPlayPlayer)` 取的，拿到 universal 层的
-        `up...` id 会 cast 失败（或静默对错误对象操作）。`_map_member` 是必需的，不是优化。
-      - `_map_member` 里 `member.player_id == delegate.player_id` 要返回 None：
-        把 delegate 自己加进自己的组会立刻下标越界/自引用。
-      - **任何异常都要吞掉**（`except Exception` + finally 复位）：外层
-        `wait_for_player_update` 5s 超时会把整条起播判失败。宁可「组没摘成但声音照响」。
-      - `_mf_set_members_busy` 防重入**必须在**：delegate 的 set_members 有可能
-        反向回到本对象（组结构复杂时），没有这个标志会死循环直到栈溢出。
-      - 兜底 delegate 选择（无活动输出协议时遍历 `_backing_protocol_player_ids()`）
-        要保留：刚重建/未起播时 `_get_active_output_protocol_player()` 返回 None，
-        直接放弃会丢掉组的重建能力。
-
-    撤除条件 / 替代方案
-      - 上游 `ProtocolBackedPlayer` 开始转发 `set_members`，或 MA 不再让 universal
-        player 充当 sync_group 组长 —— 那时删本补丁。
-      - 若 `_protocol_player_ids` / `_backing_protocol_player_ids` 改名：改用
-        `mass.players.all_players(return_protocol_players=True)` 按
-        `protocol_parent_id` 反查同域子播放器（公开 API，更稳，优先选这条替代）。
-      - 若 `_get_active_output_protocol_player()` 改名：用 `player.active_output_protocol`
-        （字段）→ `mass.players.get_player(id)` 自行解析。
-    """
-    try:
-        from music_assistant.models.player import PlayerFeature
-        from music_assistant.providers.universal_player.player import UniversalPlayer
-    except Exception as exc:  # noqa: BLE001
-        log.warning("shim: UniversalPlayer set_members 补丁跳过: %s", exc)
-        return False
-    if getattr(UniversalPlayer, "_mf_universal_set_members", False):
-        return True
-
-    def _domain(player: Any) -> str | None:
-        return getattr(getattr(player, "provider", None), "domain", None)
-
-    def _features(player: Any) -> set[Any]:
-        feats = getattr(player, "supported_features", None)
-        if not feats:
-            feats = getattr(getattr(player, "state", None), "supported_features", None)
-        return set(feats or ())
-
-    def _protocol_ids(player: Any) -> list[str]:
-        return list(getattr(player, "_protocol_player_ids", None) or ())
-
-    def _pick_delegate(outer: Any) -> Any:
-        """本机当前承载音频的协议播放器（组同步的真正执行者）。"""
-        delegate = outer._get_active_output_protocol_player()
-        if delegate is not None:
-            return delegate
-        # 没有显式活动输出协议时（未起播/刚重建），退化成「第一个能 set_members 的协议子播放器」
-        for pid in outer._backing_protocol_player_ids():
-            proto = outer.mass.players.get_player(pid)
-            if proto is not None and PlayerFeature.SET_MEMBERS in _features(proto):
-                return proto
-        return None
-
-    def _map_member(mass: Any, delegate: Any, member_id: str) -> str | None:
-        """成员 id → 与 delegate 同协议域的播放器 id。"""
-        member = mass.players.get_player(member_id)
-        if member is None or member.player_id == delegate.player_id:
-            return None
-        domain = _domain(delegate)
-        if domain is not None and _domain(member) == domain:
-            return member.player_id
-        # Universal Player 包装层：优先用它当前的活动输出协议，再退回同域协议子播放器
-        out = getattr(member, "active_output_protocol", None)
-        if out and out != "native":
-            proto = mass.players.get_player(out)
-            if proto is not None and _domain(proto) == domain:
-                return proto.player_id
-        for pid in _protocol_ids(member):
-            proto = mass.players.get_player(pid)
-            if proto is not None and _domain(proto) == domain:
-                return proto.player_id
-        return None
-
-    async def set_members(
-        self: Any,
-        player_ids_to_add: list[str] | None = None,
-        player_ids_to_remove: list[str] | None = None,
-    ) -> None:
-        if getattr(self, "_mf_set_members_busy", False):
-            # 防重入：delegate 若又回头调到本对象，直接放弃（绝不死循环）
-            return
-        self._mf_set_members_busy = True
-        try:
-            delegate = _pick_delegate(self)
-            if delegate is None or PlayerFeature.SET_MEMBERS not in _features(delegate):
-                self.logger.debug(
-                    "MF: universal %s 没有可用的协议播放器执行 set_members，忽略 add=%s remove=%s",
-                    self.player_id,
-                    player_ids_to_add,
-                    player_ids_to_remove,
-                )
-                return
-            add = [pid for pid in (_map_member(self.mass, delegate, m) for m in (player_ids_to_add or ())) if pid]
-            remove = [
-                pid for pid in (_map_member(self.mass, delegate, m) for m in (player_ids_to_remove or ())) if pid
-            ]
-            if not add and not remove:
-                self.logger.warning(
-                    "MF: universal %s set_members 无可映射成员，ignored add=%s remove=%s",
-                    self.player_id,
-                    player_ids_to_add,
-                    player_ids_to_remove,
-                )
-                return
-            self.logger.info(
-                "MF: universal %s 转发 set_members → %s add=%s remove=%s",
-                self.player_id,
-                delegate.player_id,
-                add,
-                remove,
-            )
-            await delegate.set_members(
-                player_ids_to_add=add or None,
-                player_ids_to_remove=remove or None,
-            )
-        except Exception as exc:  # noqa: BLE001
-            # 绝不让这个补丁把起播打断：记录后放行（设备可能仍在组内，但声音照响）
-            self.logger.warning("MF: universal set_members 转发失败: %s", exc)
-        finally:
-            self._mf_set_members_busy = False
-
-    set_members._mf_universal_set_members = True  # type: ignore[attr-defined]
-    UniversalPlayer.set_members = set_members  # type: ignore[method-assign]
-    UniversalPlayer._mf_universal_set_members = True  # type: ignore[attr-defined]
-    log.info("shim: UniversalPlayer.set_members 转发补丁已安装")
-    return True
-
-
 def _patch_membuf_source_not_found() -> bool:
     """MF membuf 源不可达时归一成 MediaNotFoundError（MA 的「不可播」语义）。
 
@@ -1333,6 +1163,8 @@ def _patch_membuf_source_not_found() -> bool:
 DEFAULT_PREV_BUFFER_RELEASE_S = 45.0
 PREV_BUFFER_RELEASE_RETRY_S = 2.0
 _PREV_RELEASE_TASKS: dict[str, dict[str, Any]] = {}
+# (queue_id, queue_item_id) -> monotonic 到期时刻：到期后 audio_in_scope 放行该上一首 buffer
+_PREV_BUFFER_EXPIRY: dict[tuple[str, str], float] = {}
 
 
 def _prev_buffer_release_delay() -> float:
@@ -1357,63 +1189,77 @@ def _prev_buffer_release_delay() -> float:
 def _patch_prev_buffer_release() -> bool:
     """切歌 N 秒（默认 45s）后释放「上一首」的 PCM 缓冲（省 30~60MB/首）。
 
+    MA 2.11.1 适配（2026-12-22）：
+      MA 2.11.1 重写了缓冲生命周期：`AudioBuffer.may_release` 回调 =
+      `not PlayerQueuesController.audio_in_scope(queue_item, buffer)`，官方
+      `release_unneeded_audio(queue_id)` 遍历队列缓冲调用
+      `buffer.release_if_unneeded()`（内部检查 `has_readers` / 生产者取消中）。
+      但 `audio_in_scope` 对 `_played_before()` 的上一首（`index_in_buffer - 1`，
+      且 `eof` 无错）始终返回 True —— 上一首 PCM 仍要留到再切下一首。
+
     依赖锚点（MA 内部实现，升级必查）
-      - `music_assistant.controllers.player_queues.stream_feeder.StreamFeederMixin
-        ._cleanup_stale_queue_buffers(queue_id, current_index)`：由
-        `PlayerQueuesController.track_loaded_in_buffer` 在每首第一个 chunk 时调用；
-        补丁在它 `await` 完成后给 `current_index - 1` 排延迟释放。
+      - `music_assistant.controllers.player_queues.controller.PlayerQueuesController
+        .track_loaded_in_buffer(queue_id, item_id, faded_in=False)`：每首加载进缓冲时
+        调用（末尾会调 `release_unneeded_audio`）；补丁在 original 返回后给
+        `index - 1`（上一首）排延迟释放。
+      - `music_assistant.controllers.player_queues.stream_slots.StreamSlotsMixin
+        .audio_in_scope(queue_item, audio_buffer)`：决定 buffer 是否仍在队列范围内；
+        补丁在到期后放行「上一首」的 scope（返回 False），让官方
+        `release_if_unneeded` 接手释放。
+      - `PlayerQueuesController.release_unneeded_audio(queue_id)`（官方释放入口）
       - `PlayerQueuesController._queue_data[queue_id]`（`PlayerQueueData`：`items` /
         `session_id` / `transitioning` / `next_item_id_preparing` /
         `next_item_id_enqueued`）
       - `PlayerQueue.current_index` / `.current_item` / `.index_in_buffer`
-      - `QueueItem.streamdetails.buffer`（`AudioBuffer`），与官方清理同序：
-        先 `streamdetails.buffer = None` 再 `await buffer.clear()`
-      - `AudioBuffer.size_seconds` / `.chunk_size_bytes`（仅用于日志估算释放量）
-        核对：`grep -rn "def _cleanup_stale_queue_buffers" \
-               /app/venv/lib/python3.14/site-packages/music_assistant/controllers/player_queues/`
+      - `QueueItem.queue_id` / `.queue_item_id` / `.streamdetails.buffer`（`AudioBuffer`）
+      - `AudioBuffer.cancelled` / `.eof` / `.has_error`
+        核对：`grep -rn -E "def audio_in_scope|def track_loaded_in_buffer|def release_unneeded_audio" \
+               /app/venv/lib/python3.14/site-packages/music_assistant/controllers/`
 
     不能动（改这里会静默坏掉）
-      - **只能在 `_cleanup_stale_queue_buffers` 的 wrapper 里、`await original(...)`
-        之后排程**：此时官方已清掉 `<= current_index - 2`，我们再管
-        `current_index - 1`；反过来先排程会拿到切歌前的旧索引。
-      - **同一队列同一首已有待执行的释放任务时不要重置计时**：session 重建会让
-        `track_loaded_in_buffer` 对同一首再调一次，重置会把释放无限推迟。
-      - **fire 时必须逐项复核，任一不满足就放弃 clear**：队列/条目还在、`session_id`
-        仍非空、`current_index` 有值且目标 `idx < current_index`、目标不是
-        `queue.current_item`、不是 `next_item_id_preparing` / `next_item_id_enqueued`、
-        不在 `transitioning`（为 True 时最多重试 5 次×2s）、buffer 还在。少一条都可能
-        清掉正在播/正要播的曲目（断音/无声）。
-      - **必须先摘引用再 `await clear()`**（与官方 `_cleanup_queue_audio_data` 同序）：
-        反序会在生产者取消的等待窗口里被新会话重新 attach 到已清空的 buffer。
-      - **一切异常吞掉只记 debug**，不能把队列主流程带崩；任务只做一次性释放
-        （buffer 已被官方清理时幂等跳过），不常驻、每队列至多一个待执行任务。
-      - 默认 45s 必须大于 MA 交叉淡入重叠时长（默认 8s，配置项
-        `crossfade_duration`）；若日后开启 crossfade 且调大重叠，须同步调大
+      - **释放必须走官方 `release_unneeded_audio` → `release_if_unneeded`**，不要自己
+        `streamdetails.buffer = None; await buffer.clear()`：2.11.1 的 buffer 有读者
+        计数 / 生产者取消保护（`has_readers` / `producer.cancelling()`），绕过会把正在
+        读的流打断。补丁只把到期上一首从 `audio_in_scope` 放出去，其余交给 MA。
+      - **只能在 `track_loaded_in_buffer` 的 wrapper 里、`original(...)` 之后排程**：
+        此时 `index_in_buffer` 已指向新曲；反过来会拿到切歌前的旧索引。
+      - **同一队列同一首已有待执行任务时不重置计时**：session 重建会对同一首再调
+        `track_loaded_in_buffer`，重置会把释放无限推迟。
+      - **fire 时逐项复核**（队列/条目在、`session_id` 非空、目标 `idx < 当前位置`、
+        不是 `current_item`、不是 `next_item_id_preparing` / `next_item_id_enqueued`、
+        不在 `transitioning`（最多重试 5 次×2s））：少一条都可能放掉正在播/正要播的曲。
+      - **到期前若队列又想要这首**（用户点回上一首 / 成为下一首），`audio_in_scope`
+        wrapper 必须清掉过期标记并返回 True（重新纳入 scope），不能误放。
+      - 默认 45s 必须大于 MA 交叉淡入重叠时长（默认 8s）；调大 crossfade 时同步调大
         `MF_PREV_BUFFER_RELEASE_S`。
-      - 只释放 `AudioBuffer`（PCM），不碰 `streamdetails` 其它字段，也不碰下一首
-        预缓冲（`current_index + 1` 由 MA 的 `prepare_next_audio_buffer` 管）。
+      - 只释放上一首的 `AudioBuffer`（PCM），不碰 `streamdetails` 其它字段，也不碰下一首
+        预缓冲。
       - `targets` 的 key 固定为 `prev_buffer_release`（CI smoke 正向断言依赖它）。
 
     撤除条件 / 替代方案
       - MA 官方若自带「上一首缓冲延迟释放 / 按需淘汰」，删本补丁。
-      - `_cleanup_stale_queue_buffers` 改名或不再由 `track_loaded_in_buffer` 触发：
-        `targets` 变 False，按上面锚点重挂或撤除。
-      - `PlayerQueueData` 字段改名时：守卫会因取不到属性偏保守（跳过释放，内存
-        收益回退但无害）；升级后核对字段名并确认 240 出现释放日志即可。
+      - `track_loaded_in_buffer` / `audio_in_scope` / `release_unneeded_audio` 改名或
+        语义变化：`targets` 变 False，按上面锚点重挂或撤除。
     """
     try:
-        from music_assistant.controllers.player_queues.stream_feeder import (
-            StreamFeederMixin,
+        from music_assistant.controllers.player_queues.controller import (
+            PlayerQueuesController,
+        )
+        from music_assistant.controllers.player_queues.stream_slots import (
+            StreamSlotsMixin,
         )
     except Exception as exc:  # noqa: BLE001
         log.warning("shim: 上一首缓冲延迟释放补丁跳过: %s", exc)
         return False
 
-    original = getattr(StreamFeederMixin, "_cleanup_stale_queue_buffers", None)
-    if original is None:
-        log.warning("shim: 未找到 _cleanup_stale_queue_buffers，上一首延迟释放跳过")
+    original_track = getattr(PlayerQueuesController, "track_loaded_in_buffer", None)
+    original_scope = getattr(StreamSlotsMixin, "audio_in_scope", None)
+    if original_track is None or original_scope is None:
+        log.warning(
+            "shim: 未找到 track_loaded_in_buffer/audio_in_scope，上一首延迟释放跳过"
+        )
         return False
-    if getattr(original, "_mf_prev_buffer_release", False):
+    if getattr(original_track, "_mf_prev_buffer_release", False):
         return True
 
     import asyncio as _asyncio
@@ -1425,6 +1271,30 @@ def _patch_prev_buffer_release() -> bool:
         task = entry.get("task") if entry else None
         if task is not None and not task.done():
             task.cancel()
+
+    def _expiry_key(queue_item: Any) -> tuple[str, str]:
+        return (
+            str(getattr(queue_item, "queue_id", "") or ""),
+            str(getattr(queue_item, "queue_item_id", "") or ""),
+        )
+
+    @wraps(original_scope)
+    def audio_in_scope(self_obj: Any, queue_item: Any, audio_buffer: Any) -> bool:
+        result = original_scope(self_obj, queue_item, audio_buffer)
+        if not result:
+            return False
+        key = _expiry_key(queue_item)
+        expiry = _PREV_BUFFER_EXPIRY.get(key)
+        if expiry is None or time.monotonic() < expiry:
+            return True
+        # 到期：除非队列此刻又想要这首（点回上一首 / 变成下一首），否则放行给官方释放
+        try:
+            if self_obj.wants_audio(queue_item):
+                _PREV_BUFFER_EXPIRY.pop(key, None)
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
 
     async def _release_later(
         self_obj: Any, queue_id: str, item_id: str, wait_s: float
@@ -1465,9 +1335,11 @@ def _patch_prev_buffer_release() -> bool:
                 queue = self_obj.get(queue_id)
             except Exception:  # noqa: BLE001
                 queue = None
-            cur_index = getattr(queue, "current_index", None)
+            if queue is None:
+                return
+            cur_index = getattr(queue, "index_in_buffer", None)
             if cur_index is None:
-                cur_index = getattr(queue, "index_in_buffer", None)
+                cur_index = getattr(queue, "current_index", None)
             if cur_index is None:
                 return
             current_item = getattr(queue, "current_item", None)
@@ -1475,6 +1347,7 @@ def _patch_prev_buffer_release() -> bool:
                 current_item is not None
                 and getattr(current_item, "queue_item_id", None) == item_id
             ):
+                _PREV_BUFFER_EXPIRY.pop((queue_id, item_id), None)
                 return  # 用户点回上一首：已重新成为当前曲，保留
             if idx >= cur_index:
                 return  # 已成为当前/后续曲
@@ -1492,22 +1365,26 @@ def _patch_prev_buffer_release() -> bool:
             )
             if buffer is None:
                 return
-            try:
-                freed_mb = (
-                    buffer.size_seconds * buffer.chunk_size_bytes
-                ) / (1024.0 * 1024.0)
-            except Exception:  # noqa: BLE001
-                freed_mb = 0.0
-            # 与 MA 官方清理同序：先摘掉引用再清空
-            streamdetails.buffer = None
-            await buffer.clear()
-            log.info(
-                "shim: 延迟释放上一首 PCM 缓冲 queue=%s item=%s ~%.1fMB（切歌后 %gs）",
-                queue_id,
-                item_id,
-                freed_mb,
-                wait_s,
+            # 过期标记已在排程时写入：audio_in_scope 放行后由官方入口安全释放
+            self_obj.release_unneeded_audio(queue_id)
+            still_there = (
+                getattr(streamdetails, "buffer", None) is buffer
+                and not getattr(buffer, "cancelled", False)
             )
+            if still_there:
+                log.debug(
+                    "shim: 上一首缓冲暂未释放（仍有读者或未 eof），留待后续官方清理 queue=%s item=%s",
+                    queue_id,
+                    item_id,
+                )
+            else:
+                _PREV_BUFFER_EXPIRY.pop((queue_id, item_id), None)
+                log.info(
+                    "shim: 延迟释放上一首 PCM 缓冲 queue=%s item=%s（切歌后 %gs）",
+                    queue_id,
+                    item_id,
+                    wait_s,
+                )
         except _asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -1523,48 +1400,65 @@ def _patch_prev_buffer_release() -> bool:
             if task is _asyncio.current_task():
                 _PREV_RELEASE_TASKS.pop(queue_id, None)
 
-    def _schedule(self_obj: Any, queue_id: str, current_index: int) -> None:
+    def _schedule(self_obj: Any, queue_id: str, item_id: str) -> None:
         queue_data = getattr(self_obj, "_queue_data", {}).get(queue_id)
         items = list(getattr(queue_data, "items", None) or [])
-        prev_index = current_index - 1
+        cur_index = next(
+            (
+                i
+                for i, it in enumerate(items)
+                if getattr(it, "queue_item_id", None) == item_id
+            ),
+            None,
+        )
+        if cur_index is None:
+            _cancel_pending(queue_id)
+            return
+        prev_index = cur_index - 1
         if prev_index < 0 or prev_index >= len(items):
             _cancel_pending(queue_id)
             return
-        item = items[prev_index]
-        item_id = str(getattr(item, "queue_item_id", "") or "")
-        if not item_id:
+        prev_item = items[prev_index]
+        prev_id = str(getattr(prev_item, "queue_item_id", "") or "")
+        if not prev_id:
             return
-        streamdetails = getattr(item, "streamdetails", None)
+        streamdetails = getattr(prev_item, "streamdetails", None)
         if streamdetails is None or getattr(streamdetails, "buffer", None) is None:
             return
         entry = _PREV_RELEASE_TASKS.get(queue_id)
-        if entry is not None and entry.get("item_id") == item_id:
+        if entry is not None and entry.get("item_id") == prev_id:
             task = entry.get("task")
             if task is not None and not task.done():
                 return  # 同一首已有待执行任务：不重置计时
         _cancel_pending(queue_id)
+        # 只保留当前队列最新一条过期标记，旧的清掉（避免同队列历史曲目误放 scope）
+        for key in [
+            k for k in _PREV_BUFFER_EXPIRY if k[0] == queue_id and k[1] != prev_id
+        ]:
+            _PREV_BUFFER_EXPIRY.pop(key, None)
+        _PREV_BUFFER_EXPIRY[(queue_id, prev_id)] = time.monotonic() + delay
         task = _asyncio.create_task(
-            _release_later(self_obj, queue_id, item_id, delay),
+            _release_later(self_obj, queue_id, prev_id, delay),
             name=f"mf_prev_buffer_release_{queue_id}",
         )
-        _PREV_RELEASE_TASKS[queue_id] = {"task": task, "item_id": item_id}
+        _PREV_RELEASE_TASKS[queue_id] = {"task": task, "item_id": prev_id}
 
-    @wraps(original)
-    async def _cleanup_with_prev_release(
-        self_obj: Any, queue_id: str, current_index: int, *args: Any, **kwargs: Any
+    @wraps(original_track)
+    def track_loaded_in_buffer(
+        self_obj: Any, queue_id: str, item_id: str, *args: Any, **kwargs: Any
     ) -> Any:
-        result = await original(self_obj, queue_id, current_index, *args, **kwargs)
+        result = original_track(self_obj, queue_id, item_id, *args, **kwargs)
         try:
-            _schedule(self_obj, queue_id, current_index)
+            _schedule(self_obj, queue_id, item_id)
         except Exception as exc:  # noqa: BLE001
             log.debug("shim: 上一首延迟释放排程失败 queue=%s: %s", queue_id, exc)
         return result
 
-    _cleanup_with_prev_release._mf_prev_buffer_release = True  # type: ignore[attr-defined]
-    StreamFeederMixin._cleanup_stale_queue_buffers = _cleanup_with_prev_release  # type: ignore[method-assign]
+    track_loaded_in_buffer._mf_prev_buffer_release = True  # type: ignore[attr-defined]
+    PlayerQueuesController.track_loaded_in_buffer = track_loaded_in_buffer  # type: ignore[method-assign]
+    StreamSlotsMixin.audio_in_scope = audio_in_scope  # type: ignore[method-assign]
     log.info("shim: 上一首缓冲延迟释放已安装（切歌后 %gs 释放）", delay)
     return True
-
 
 # ---------------------------------------------------------------------------
 # 清空队列联动结束流会话（2026-12-22）
@@ -1673,6 +1567,8 @@ def _patch_clear_flow_reset() -> bool:
             task = entry.get("task") if entry else None
             if task is not None and not task.done():
                 task.cancel()
+            for key in [k for k in _PREV_BUFFER_EXPIRY if k[0] == queue_id]:
+                _PREV_BUFFER_EXPIRY.pop(key, None)
         except Exception as exc:  # noqa: BLE001
             log.debug("shim: 清空队列清理失败 queue=%s: %s", queue_id, exc)
         return result
@@ -1755,7 +1651,6 @@ def main() -> None:
     version = _probe_version()
     results = {
         "group_device_commands": _patch_group_device_commands(),
-        "universal_set_members": _patch_universal_set_members(),
         # MA 队列只 catch (MediaNotFoundError, AudioError)；MF 死源抛的
         # InvalidDataError 会把 sendspin playback 任务打死（曲末静音）。
         "membuf_source_not_found": _patch_membuf_source_not_found(),

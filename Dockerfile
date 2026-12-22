@@ -2,8 +2,8 @@
 #
 # 与官方镜像的差别：
 #   1. ENTRYPOINT 换成 mf-entrypoint.sh，在 MA 进程内、MA 启动前注入 ma_host.py
-#      的兼容补丁（DIDL MIME / 关闭 MA 广告 / 关闭 Sendspin 广告 /
-#      Sendspin 强制 FLAC / 组成员命令过滤 / 组成员 set_members / 版本信息页）；
+#      的兼容补丁（组成员命令过滤 / 死源归一 / 上一首缓冲延迟释放 /
+#      清空队列联动结束流会话 / 唤醒 API / 版本信息页）；
 #   2. 多阶段构建从仓库 .git 读出版本号与 commit，写入 /etc/mf-ma-version.env，
 #      供 shim 的 `/mf/version` 页面展示（不需要 CI 传 build-arg）。
 #
@@ -12,8 +12,8 @@
 #   docker build --build-arg MA_IMAGE_TAG=2.10.15 -t mf-ma:2.10.15 .  # 需要钉版本时
 # 发布由 .github/workflows/build.yml 推到 ghcr.io/<owner>/mf-ma（默认 latest）。
 
-# 全局 build-arg：默认跟随官方 MA latest；钉版本时 --build-arg MA_IMAGE_TAG=2.10.15
-ARG MA_IMAGE_TAG=latest
+# 全局 build-arg：默认钉 2.11.1（shim 补丁按该版本适配）；需要别的版本时 --build-arg MA_IMAGE_TAG=x.y.z
+ARG MA_IMAGE_TAG=2.11.1
 
 # ---------------- 版本提取阶段 ----------------
 # 从构建上下文的 .git 读 tag/commit，生成 KEY=VALUE 环境文件；最终镜像只 COPY

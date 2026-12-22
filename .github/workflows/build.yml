@@ -7,16 +7,16 @@ on:
   workflow_dispatch:
     inputs:
       ma_tag:
-        description: "上游 MA 镜像 tag（默认 latest；需要钉版本时再填，如 2.10.15）"
+        description: "上游 MA 镜像 tag（默认钉 2.10.16：shim 补丁按该版本适配；升 MA 需先适配补丁）"
         required: false
-        default: "latest"
+        default: "2.10.16"
 
 permissions:
   contents: read
   packages: write
 
 env:
-  MA_IMAGE_TAG: ${{ inputs.ma_tag || 'latest' }}
+  MA_IMAGE_TAG: ${{ inputs.ma_tag || '2.10.16' }}
 
 concurrency:
   group: build-${{ github.ref }}

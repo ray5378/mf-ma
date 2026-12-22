@@ -82,14 +82,22 @@ jobs:
       - name: Smoke test shim targets
         run: |
           set -euo pipefail
-          IMAGE="ghcr.io/${{ github.repository_owner }}/mf-ma:${{ env.MA_IMAGE_TAG }}"
+          # 用本次构建产出的 sha 标签验（MA_IMAGE_TAG 是基底 MA 版本，不是本仓镜像标签；
+          # 以前默认 latest 时两者恰好同名，钉 MA 版本后不能再用它拉镜像）。
+          IMAGE="ghcr.io/${{ github.repository_owner }}/mf-ma:sha-${{ github.sha }}"
+          PULLED=""
           for i in $(seq 1 12); do
             if docker pull --platform linux/amd64 "$IMAGE"; then
+              PULLED=1
               break
             fi
             echo "镜像暂不可拉取，重试 $i/12"
             sleep 5
           done
+          if [ -z "${PULLED}" ]; then
+            echo "12 次重试仍拉不到 ${IMAGE}，无法跑 smoke"
+            exit 1
+          fi
           OUT=$(docker run --rm --platform linux/amd64 "$IMAGE" --help 2>&1 || true)
           printf '%s\n' "$OUT" > /tmp/shim-help.txt
           echo "$OUT" | grep -m1 '\[MF_SHIM\]' || true
